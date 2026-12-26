@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 EVENT_TYPES = ["view", "cart", "remove_from_cart", "purchase"]
 EVENT_WEIGHTS = [0.68, 0.18, 0.05, 0.09]
+MAX_ACTIVE_SESSIONS = 50_000
 
 
 class ClickstreamEventGenerator:
@@ -59,8 +60,12 @@ class ClickstreamEventGenerator:
         now = reference_time or datetime.now(timezone.utc).replace(tzinfo=None)
         user_id = f"USER_{self.rng.randint(1, self.num_users):05d}"
 
-        # Reuse session ID 80% of the time for the same user to model multi-step funnels
+        # Reuse session ID 80% of the time for the same user to model multi-step funnels.
+        # Cap cache size to prevent unbounded heap growth when running 24/7.
         if user_id not in self.active_sessions or self.rng.random() < 0.20:
+            if user_id not in self.active_sessions and len(self.active_sessions) >= MAX_ACTIVE_SESSIONS:
+                oldest_user = next(iter(self.active_sessions))
+                self.active_sessions.pop(oldest_user, None)
             self.active_sessions[user_id] = f"SESS_{uuid.uuid4().hex[:12].upper()}"
         session_id = self.active_sessions[user_id]
 
@@ -73,15 +78,20 @@ class ClickstreamEventGenerator:
         event_type = self.rng.choices(EVENT_TYPES, weights=EVENT_WEIGHTS, k=1)[0]
 
         # Simulate network lag / mobile offline caching (Veracity - Late Data)
+        # Explicitly covers exact watermark boundary (delay == 600s and 601s).
         is_late = False
         delay_seconds = 0
         if self.rng.random() < self.config.late_data_probability:
             is_late = True
-            # 75% of late data is within the 10-min watermark (1-9 mins), 25% exceeds watermark (11-18 mins)
-            if self.rng.random() < 0.75:
-                delay_seconds = self.rng.randint(60, 540)
+            roll = self.rng.random()
+            if roll < 0.05:
+                delay_seconds = 600  # Exact watermark threshold (inclusive)
+            elif roll < 0.10:
+                delay_seconds = 601  # Just beyond watermark threshold
+            elif roll < 0.75:
+                delay_seconds = self.rng.randint(60, 599)
             else:
-                delay_seconds = self.rng.randint(660, max(720, self.config.max_late_minutes * 60))
+                delay_seconds = self.rng.randint(602, max(720, self.config.max_late_minutes * 60))
 
         event_time = now - timedelta(seconds=delay_seconds)
 
@@ -103,8 +113,14 @@ class ClickstreamEventGenerator:
         count: int = 1000,
         start_time: datetime | None = None,
         step_ms: int = 50,
+        inject_edge_cases: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Generate a batch of chronological clickstream events."""
+        """
+        Generate a batch of chronological clickstream events.
+        When `inject_edge_cases=True`, appends controlled streaming anomalies (~1.5%)
+        such as duplicate `event_id` (Kafka retry), future clock-skew timestamp,
+        negative price, unknown `event_type`, and malformed timestamp (poison pill).
+        """
         current_time = start_time or (
             datetime.now(timezone.utc).replace(tzinfo=None)
             - timedelta(seconds=int(count * step_ms / 1000.0))
@@ -113,6 +129,36 @@ class ClickstreamEventGenerator:
         for _ in range(count):
             events.append(self.generate_single_event(reference_time=current_time))
             current_time += timedelta(milliseconds=step_ms)
+
+        if inject_edge_cases and events:
+            n_anomalies = max(5, int(len(events) * 0.015))
+            per_type = max(1, n_anomalies // 5)
+            # 1. Duplicate event_id (simulating Kafka retry without idempotence)
+            for idx in range(per_type):
+                dup = dict(events[idx % len(events)])
+                events.append(dup)
+            # 2. Future clock-skew timestamps (+25 minutes ahead)
+            for _ in range(per_type):
+                ev = self.generate_single_event(reference_time=current_time + timedelta(minutes=25))
+                ev["is_late"] = False
+                ev["delay_seconds"] = -1500
+                events.append(ev)
+            # 3. Negative price
+            for _ in range(per_type):
+                ev = self.generate_single_event(reference_time=current_time)
+                ev["price"] = -abs(ev["price"])
+                events.append(ev)
+            # 4. Unknown event_type
+            for _ in range(per_type):
+                ev = self.generate_single_event(reference_time=current_time)
+                ev["event_type"] = "corrupted_action"
+                events.append(ev)
+            # 5. Malformed timestamp (poison pill)
+            for _ in range(per_type):
+                ev = self.generate_single_event(reference_time=current_time)
+                ev["timestamp"] = "NOT_A_TIMESTAMP"
+                events.append(ev)
+
         return events
 
     def save_jsonl_to_raw_layer(
@@ -156,10 +202,13 @@ class ClickstreamEventGenerator:
             while max_events is None or sent < max_events:
                 event = self.generate_single_event()
                 # Semantic Partitioning: key = user_id ensures ordered events per user in a partition
-                producer.send(
+                future = producer.send(
                     self.config.topic,
                     key=event["user_id"],
                     value=event,
+                )
+                future.add_errback(
+                    lambda exc: logger.error("Kafka delivery failed on '%s': %s", self.config.topic, exc)
                 )
                 sent += 1
                 if sent % 250 == 0:
@@ -180,10 +229,22 @@ class ClickstreamEventGenerator:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     generator = ClickstreamEventGenerator()
+    attempt = 0
     while True:
         try:
             generator.stream_to_kafka()
+            attempt = 0
+        except KeyboardInterrupt:
+            logger.info("Clickstream generator stopped by user.")
+            break
         except Exception as err:
-            logger.warning("Kafka connection retry in 5s (%s)...", err)
-            time.sleep(5)
+            attempt += 1
+            backoff_sec = min(60, 2 ** min(attempt, 6))
+            logger.warning(
+                "Kafka connection failed (attempt %d: %s). Retrying in %ds...",
+                attempt,
+                err,
+                backoff_sec,
+            )
+            time.sleep(backoff_sec)
 

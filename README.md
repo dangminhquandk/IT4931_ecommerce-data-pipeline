@@ -1,11 +1,11 @@
 # 🛒 Hệ Thống Đường Ống Dữ Liệu Thương Mại Điện Tử Thời Gian Thực (IT4931 - Nhóm 3)
 
-**Học phần:** IT4931 - Lưu trữ và Xử lý Dữ liệu Lớn (Trường CNTT&TT - Đại học Bách Khoa Hà Nội)  
-**Giảng viên hướng dẫn:** TS. Vũ Tuyết Trinh  
+**Học phần:** IT4931 - Lưu trữ và Xử lý Dữ liệu Lớn (Trường CNTT&TT - Đại học Bách Khoa Hà Nội)
+**Giảng viên hướng dẫn:** TS. Vũ Tuyết Trinh
 **Nhóm thực hiện:** Nhóm 3
 
 | Họ và tên | MSSV |
-|---|---|
+| ----------------------------------- | ------------- |
 | **Phạm Văn Quyết** | `202416331` |
 | **Vũ Việt Tiến** | `202416362` |
 | **Nguyễn Xuân Hồng Quân** | `202416321` |
@@ -18,8 +18,9 @@
 Dự án xây dựng và triển khai một hệ thống lưu trữ và xử lý dữ liệu thương mại điện tử theo mô hình **Lambda Architecture** trên nền tảng **HDFS**, kết hợp định dạng lưu trữ hướng cột **Apache Parquet**, nén **Snappy**, và chiến lược **Partitioning** (`year=/month=/`, bổ sung `event_type=` cho luồng clickstream); đồng thời triển khai hai nhánh xử lý **Batch (Spark SQL & MLlib)** và **Streaming (Kafka & Spark Structured Streaming)** để đánh giá thực nghiệm hiệu năng truy vấn, dung lượng I/O quét và tài nguyên phần cứng.
 
 ### Phân Tích Đặc Trưng 5V Của Dữ Liệu Lớn
+
 | Đặc trưng 5V | Thể hiện trong Hệ thống | Giải pháp Kỹ thuật Triển khai |
-|---|---|---|
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Volume** *(Dung lượng)* | **>1,000,000 bản ghi** giao dịch lịch sử (`Order_ID, Customer_ID, Product_ID, Price, Category, Order_Status, Timestamp`) và luồng nhật ký Clickstream. | Lưu trữ phân tán trên **HDFS** (`Block size = 128MB`, `Replication = 1`), chuyển đổi sang định dạng cột **Parquet** + nén **Snappy** + *Dictionary Encoding*. |
 | **Velocity** *(Tốc độ)* | Luồng sự kiện Clickstream (`user_id, product_id, event_type, session_id, timestamp`) phát sinh liên tục theo thời gian thực. | **Apache Kafka** (`clickstream-events`, *Semantic Partitioning* theo `user_id`) kết hợp **Spark Structured Streaming** (*Sliding Window 1 phút, trượt 10 giây*). |
 | **Variety** *(Đa dạng)* | Kết hợp dữ liệu bảng **CSV** có cấu trúc (giao dịch lịch sử, danh mục sản phẩm) và nhật ký **JSON** bán cấu trúc (luồng sự kiện người dùng). | Chuẩn hóa đa định dạng tại tầng **Raw Data Layer** trên HDFS trước khi hợp nhất sang Parquet tại **Refined & Partitioned Layer**. |
@@ -119,14 +120,19 @@ IT4931_ecommerce-data-pipeline/
 ## 🚀 IV. Hướng Dẫn Khởi Chạy & Thực Nghiệm
 
 ### Phương Án 1: Triển Khai Toàn Bộ Cụm Hạ Tầng Với Docker Compose
+
 1. Khởi tạo đồng bộ 9 dịch vụ container (Zookeeper, Kafka, Event Generator, HDFS NameNode, HDFS DataNode, Spark Master, Spark Worker, PostgreSQL, Streamlit Dashboard):
+
    ```bash
    docker compose up -d --build
    ```
+
 2. Nạp tập dữ liệu lịch sử (>1,000,000 bản ghi) lên HDFS và kích hoạt các tác vụ Spark Batch, SQL Benchmark & Structured Streaming:
+
    ```bash
    bash scripts/submit_spark_jobs.sh
    ```
+
 3. Truy cập các giao diện quản trị và trực quan hóa:
    - **Streamlit Dashboard:** `http://localhost:8501`
    - **HDFS NameNode Web UI:** `http://localhost:9870`
@@ -134,22 +140,29 @@ IT4931_ecommerce-data-pipeline/
    - **PostgreSQL Serving DB:** `localhost:5432` (`db=ecommerce_serving`, `user=postgres`, `password=postgres`)
 
 ### Phương Án 2: Chạy Thực Nghiệm & Kiểm Thử Trực Tiếp Trên Máy Cục Bộ (Standalone Mode)
+
 1. Khởi tạo môi trường ảo và cài đặt thư viện:
+
    ```bash
    python -m venv .venv
    # Windows PowerShell:
    .\.venv\Scripts\pip install -r requirements.txt
    ```
+
 2. Chạy toàn bộ đường ống dữ liệu với **1,050,000 bản ghi giao dịch** và thực nghiệm **SQL Benchmark**:
+
    ```bash
    .\.venv\Scripts\python scripts/run_local_demo.py --rows 1050000 --events 3600
    ```
+
 3. Chạy bộ kiểm thử tự động (`pytest`):
+
    ```bash
    .\.venv\Scripts\pytest -v
    ```
+
 4. Khởi động giao diện **Streamlit Dashboard**:
+
    ```bash
    .\.venv\Scripts\streamlit run src/dashboard/app.py
    ```
-

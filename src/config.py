@@ -114,6 +114,9 @@ class StreamingConfig:
     slide_duration: str = os.getenv("STREAM_SLIDE_DURATION", "10 seconds")
     watermark_delay: str = os.getenv("STREAM_WATERMARK_DELAY", "10 minutes")
     trigger_interval: str = os.getenv("STREAM_TRIGGER_INTERVAL", "10 seconds")
+    max_offsets_per_trigger: int = int(os.getenv("STREAM_MAX_OFFSETS_PER_TRIGGER", "50000"))
+    starting_offsets: str = os.getenv("KAFKA_STARTING_OFFSETS", "earliest")
+    max_future_skew_minutes: int = int(os.getenv("STREAM_MAX_FUTURE_SKEW_MINUTES", "5"))
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,7 @@ class DatabaseConfig:
     user: str = os.getenv("POSTGRES_USER", "postgres")
     password: str = os.getenv("POSTGRES_PASSWORD", "postgres")
     sqlite_fallback_path: Path = LOCAL_DATA_DIR / "serving_layer.db"
+    require_postgres: bool = os.getenv("REQUIRE_POSTGRES", "false").lower() in ("1", "true", "yes")
 
     @property
     def jdbc_url(self) -> str:

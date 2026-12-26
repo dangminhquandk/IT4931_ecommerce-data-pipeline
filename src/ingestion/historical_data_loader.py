@@ -69,6 +69,7 @@ PRICE_RANGES = {
 }
 
 ORDER_STATUSES = ["Completed", "Processing", "Cancelled", "Returned", "Refunded"]
+VALID_ORDER_STATUSES = set(ORDER_STATUSES)
 ORDER_STATUS_WEIGHTS = [0.76, 0.08, 0.09, 0.04, 0.03]
 SUPPLIER_REGIONS = ["Asia-Pacific", "North America", "Europe", "Domestic-VN"]
 
@@ -176,21 +177,64 @@ def generate_historical_transactions(
     )
     timestamps = base_dates.dt.strftime("%Y-%m-%d %H:%M:%S").to_numpy(dtype=object)
 
-    # Inject controlled Veracity issues (missing Category, negative Price, duplicate Order_ID)
+    # Inject controlled Veracity issues: missing Category, invalid Price, duplicate Order_ID,
+    # malformed/future Timestamp, and (when batch is large enough) invalid Order_Status / NULL Customer_ID
     n_dirty = int(num_records * inject_dirty_rate)
-    n_missing_cat = n_dirty // 3
-    n_invalid_price = n_dirty // 3
-    n_dup_orders = n_dirty - n_missing_cat - n_invalid_price
+    if n_dirty >= 30:
+        n_edge_extra = max(2, int(n_dirty * 0.10))
+        n_invalid_ts = n_edge_extra // 2
+        n_invalid_status_or_key = n_edge_extra - n_invalid_ts
+        n_core = n_dirty - n_edge_extra
+    else:
+        n_invalid_ts = 0
+        n_invalid_status_or_key = 0
+        n_core = n_dirty
+
+    n_missing_cat = n_core // 3
+    n_invalid_price = n_core // 3
+    n_dup_orders = n_core - n_missing_cat - n_invalid_price
 
     if n_dirty > 0:
         dirty_indices = rng.choice(num_records, size=n_dirty, replace=False)
-        cat_idx = dirty_indices[:n_missing_cat]
-        price_idx = dirty_indices[n_missing_cat : n_missing_cat + n_invalid_price]
-        dup_idx = dirty_indices[n_missing_cat + n_invalid_price :]
+        cursor = 0
+        cat_idx = dirty_indices[cursor : cursor + n_missing_cat]
+        cursor += n_missing_cat
+        price_idx = dirty_indices[cursor : cursor + n_invalid_price]
+        cursor += n_invalid_price
+        dup_idx = dirty_indices[cursor : cursor + n_dup_orders]
+        cursor += n_dup_orders
+        ts_idx = dirty_indices[cursor : cursor + n_invalid_ts]
+        cursor += n_invalid_ts
+        extra_idx = dirty_indices[cursor:]
 
+        # Mix of NULL and whitespace-only Category
         categories[cat_idx] = None
+        if len(cat_idx) >= 2:
+            categories[cat_idx[: len(cat_idx) // 5]] = "   "
+
+        # Mix of negative, boundary zero (0.0), and NaN Price
         prices[price_idx] = -np.abs(prices[price_idx])
+        if len(price_idx) >= 10:
+            zero_cut = len(price_idx) // 10
+            nan_cut = zero_cut * 2
+            prices[price_idx[:zero_cut]] = 0.0
+            prices[price_idx[zero_cut:nan_cut]] = np.nan
+
+        # Duplicate Order_ID while keeping distinct Timestamp & Order_Status to test deterministic dedup
         order_ids[dup_idx] = order_ids[np.maximum(0, dup_idx - 1)]
+
+        # Malformed & far-future timestamps
+        if len(ts_idx) > 0:
+            half_ts = len(ts_idx) // 2
+            timestamps[ts_idx[:half_ts]] = "INVALID_TIMESTAMP"
+            timestamps[ts_idx[half_ts:]] = "2099-12-31 23:59:59"
+
+        # Invalid enum Order_Status & missing Customer_ID
+        if len(extra_idx) > 0:
+            statuses = statuses.astype(object)
+            half_ex = len(extra_idx) // 2
+            statuses[extra_idx[:half_ex]] = "CorruptedStatus"
+            cust_ids[extra_idx[half_ex:]] = None
 
     df = pd.DataFrame(
         {
@@ -209,6 +253,8 @@ def generate_historical_transactions(
         "missing_category_injected": int(n_missing_cat),
         "invalid_price_injected": int(n_invalid_price),
         "duplicate_order_id_injected": int(n_dup_orders),
+        "invalid_timestamp_injected": int(n_invalid_ts),
+        "invalid_status_or_key_injected": int(n_invalid_status_or_key),
     }
     return df, stats
 
@@ -217,47 +263,118 @@ def convert_kaggle_csv_to_transactions(
     kaggle_csv_path: Path,
     output_csv_path: Path,
     max_rows: int | None = None,
+    include_views: bool = False,
+    chunksize: int = 200_000,
 ) -> Path:
     """
     Convert raw Kaggle Multi-Category Store CSV
     (`event_time,event_type,product_id,category_id,category_code,brand,price,user_id,user_session`)
-    into the standardized Proposal transaction schema:
+    in streaming chunks into the standardized Proposal transaction schema:
     `Order_ID,Customer_ID,Product_ID,Price,Category,Order_Status,Timestamp`.
+
+    Key correctness guarantees:
+    - Chunked reading avoids OOM on multi-GB files (e.g. `2019-Oct.csv` = 5.3 GB).
+    - Product `view` events are excluded by default (`include_views=False`) so views are never
+      falsely counted as `Completed` revenue orders.
+    - Missing `category_code`, invalid `price`, and unparseable `event_time` are preserved as
+      NULL/NaN (never fabricated) so downstream Veracity checks & quarantine handle them honestly.
     """
-    logger.info("Converting Kaggle dataset from %s...", kaggle_csv_path)
-    df = pd.read_csv(kaggle_csv_path, nrows=max_rows)
-    if "Order_ID" in df.columns and "Timestamp" in df.columns:
-        # Already in Proposal schema
-        df.to_csv(output_csv_path, index=False)
-        return output_csv_path
+    logger.info("Converting Kaggle dataset from %s (chunksize=%d)...", kaggle_csv_path, chunksize)
+    output_csv_path.parent.mkdir(parents=True, exist_ok=True)
 
     status_map = {
         "purchase": "Completed",
         "cart": "Processing",
         "remove_from_cart": "Cancelled",
-        "view": "Completed",
     }
-    n = len(df)
-    out = pd.DataFrame(
-        {
-            "Order_ID": [f"ORD_{i:08d}" for i in range(1, n + 1)],
-            "Customer_ID": df["user_id"].astype(str).radd("CUST_"),
-            "Product_ID": df["product_id"].astype(str).radd("PROD_"),
-            "Price": pd.to_numeric(df["price"], errors="coerce").fillna(0.0),
-            "Category": df.get("category_code", pd.Series(["electronics.smartphone"] * n)).fillna(
-                "accessories.bag"
-            ),
-            "Order_Status": df.get("event_type", pd.Series(["purchase"] * n)).map(
-                lambda x: status_map.get(str(x), "Completed")
-            ),
-            "Timestamp": pd.to_datetime(df["event_time"], errors="coerce")
-            .dt.strftime("%Y-%m-%d %H:%M:%S")
-            .fillna("2025-10-15 12:00:00"),
-        }
+
+    rows_read = 0
+    rows_written = 0
+    order_seq = 1
+    first_chunk = True
+
+    with pd.read_csv(kaggle_csv_path, chunksize=chunksize) as reader:
+        for chunk in reader:
+            if max_rows is not None:
+                remaining = max_rows - rows_read
+                if remaining <= 0:
+                    break
+                if len(chunk) > remaining:
+                    chunk = chunk.iloc[:remaining].copy()
+            rows_read += len(chunk)
+
+            if "Order_ID" in chunk.columns and "Timestamp" in chunk.columns:
+                out = chunk
+            else:
+                if not include_views and "event_type" in chunk.columns:
+                    chunk = chunk[chunk["event_type"].astype(str).str.lower() != "view"].copy()
+                if chunk.empty:
+                    continue
+
+                n = len(chunk)
+                order_ids = [f"ORD_{i:08d}" for i in range(order_seq, order_seq + n)]
+                order_seq += n
+
+                if "category_code" in chunk.columns:
+                    cat_series = chunk["category_code"].where(chunk["category_code"].notna(), None)
+                else:
+                    cat_series = pd.Series([None] * n, index=chunk.index, dtype=object)
+
+                if "event_type" in chunk.columns:
+                    status_series = chunk["event_type"].map(
+                        lambda x: status_map.get(str(x).strip().lower(), "Unknown")
+                    )
+                else:
+                    status_series = pd.Series(["Unknown"] * n, index=chunk.index, dtype=object)
+
+                parsed_ts = pd.to_datetime(chunk["event_time"], errors="coerce", utc=True)
+                ts_series = parsed_ts.dt.tz_localize(None).dt.strftime("%Y-%m-%d %H:%M:%S")
+                ts_series = ts_series.where(parsed_ts.notna(), None)
+
+                out = pd.DataFrame(
+                    {
+                        "Order_ID": order_ids,
+                        "Customer_ID": chunk["user_id"].where(chunk["user_id"].notna(), None).map(
+                            lambda x: None if x is None else f"CUST_{x}"
+                        ),
+                        "Product_ID": chunk["product_id"].where(chunk["product_id"].notna(), None).map(
+                            lambda x: None if x is None else f"PROD_{x}"
+                        ),
+                        "Price": pd.to_numeric(chunk["price"], errors="coerce"),
+                        "Category": cat_series,
+                        "Order_Status": status_series,
+                        "Timestamp": ts_series,
+                    }
+                )
+
+            out.to_csv(
+                output_csv_path,
+                mode="w" if first_chunk else "a",
+                header=first_chunk,
+                index=False,
+            )
+            rows_written += len(out)
+            first_chunk = False
+
+    if first_chunk:
+        pd.DataFrame(
+            columns=[
+                "Order_ID",
+                "Customer_ID",
+                "Product_ID",
+                "Price",
+                "Category",
+                "Order_Status",
+                "Timestamp",
+            ]
+        ).to_csv(output_csv_path, index=False)
+
+    logger.info(
+        "Saved standardized transactions CSV (%d written from %d read rows) to %s",
+        rows_written,
+        rows_read,
+        output_csv_path,
     )
-    output_csv_path.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(output_csv_path, index=False)
-    logger.info("Saved standardized transactions CSV (%d rows) to %s", len(out), output_csv_path)
     return output_csv_path
 
 

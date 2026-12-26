@@ -48,6 +48,7 @@ TABLES = [
     "batch_order_status_summary",
     "batch_customer_segments",
     "data_quality_report",
+    "quarantine_records",
     "streaming_window_metrics",
     "streaming_category_metrics",
     "benchmark_results",
@@ -73,8 +74,11 @@ def get_db_client() -> ServingDatabaseClient:
 
 @st.cache_data(ttl=120, show_spinner=False)
 def load_serving_tables() -> Dict[str, pd.DataFrame]:
-    db = get_db_client()
-    return {name: db.read_table(name) for name in TABLES}
+    db = get_db_client() #  Kết nối ServingDatabaseClient
+    # Đọc trực tiếp các bảng kết quả từ Serving Layer vào Dashboard
+    data = {name: db.read_table(name) for name in TABLES}
+    data["v_lambda_unified_sales"] = db.read_table("v_lambda_unified_sales")
+    return data
 
 
 def _host_port(value: str, default_port: int) -> tuple[str, int]:
@@ -297,7 +301,7 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
                 {"label": "Tăng tốc truy vấn", "icon": "zap", "value": f"{max_speedup:.2f}<small>×</small>",
                  "sub": f"{query_short(best['query_id']).split(' · ')[0]} trên {arch_short(best['storage_architecture'])}, so với CSV" if best is not None else "So với CSV thô"},
                 {"label": "Giảm I/O", "icon": "download", "value": f"{max_io_saved:.1f}<small>%</small>",
-                 "sub": "Partition pruning + pushdown (ước lượng)"},
+                 "sub": "Partition pruning + pushdown (Parquet metadata)"},
             ]
         )
     )
@@ -338,13 +342,14 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
             ))
             fig.update_layout(yaxis_title="MB", showlegend=False, margin=dict(t=24))
             chart(fig, 300)
-            raw_mb, ref_mb = float(sd["total_size_mb"].iloc[0]), float(sd["total_size_mb"].iloc[1])
-            part_mb = float(sd["total_size_mb"].iloc[-1])
-            html(ui.insight(
-                f"Parquet + Snappy giảm dung lượng từ <b>{raw_mb:,.2f} MB</b> xuống <b>{ref_mb:,.2f} MB</b> "
-                f"(<b>{(1 - ref_mb / raw_mb) * 100:.1f}%</b>). Bản phân vùng lớn hơn {part_mb - ref_mb:,.2f} MB vì mỗi "
-                f"thư mục tháng có footer và từ điển riêng, đổi lại khả năng bỏ qua cả thư mục khi truy vấn."
-            ))
+            if len(sd) >= 2 and float(sd["total_size_mb"].iloc[0]) > 0:
+                raw_mb, ref_mb = float(sd["total_size_mb"].iloc[0]), float(sd["total_size_mb"].iloc[1])
+                part_mb = float(sd["total_size_mb"].iloc[-1])
+                html(ui.insight(
+                    f"Parquet + Snappy giảm dung lượng từ <b>{raw_mb:,.2f} MB</b> xuống <b>{ref_mb:,.2f} MB</b> "
+                    f"(<b>{(1 - ref_mb / raw_mb) * 100:.1f}%</b>). Bản phân vùng lớn hơn {part_mb - ref_mb:,.2f} MB vì mỗi "
+                    f"thư mục tháng có footer và từ điển riêng, đổi lại khả năng bỏ qua cả thư mục khi truy vấn."
+                ))
     with c2, panel():
         html(ui.card_head("Cấu hình kiến trúc", "Giá trị đọc trực tiếp từ src/config.py và kết nối hiện tại.", "sliders"))
         html(ui.spec_list([
@@ -360,7 +365,7 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
             ("Tốc độ sinh sự kiện", f"{KAFKA_CONFIG.events_per_second:g} sự kiện/giây"),
         ]))
 
-    # ---- Veracity
+    # ---- Veracity & Quarantine
     with panel():
         html(ui.card_head("Báo cáo độ tin cậy dữ liệu (Veracity)", "Kết quả làm sạch khi chuyển Raw → Refined.", "shield"))
         if not qual_df.empty:
@@ -373,8 +378,37 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
                   (r.clean_records_retained, f"{int(r.clean_records_retained):,}"),
                   (r.defect_rate_pct, f"{float(r.defect_rate_pct):.3f}%"), (r.resolution_method, r.resolution_method)]
                  for r in qual_df.itertuples()],
+                page_size=8,
+            )
+
+    unified_df = t.get("v_lambda_unified_sales", pd.DataFrame())
+    quarantine_df = t.get("quarantine_records", pd.DataFrame())
+    u_col, q_col = st.columns([1, 1.3])
+    with u_col, panel():
+        html(ui.card_head("Hợp nhất Batch + Speed (Lambda View)", "Đọc trực tiếp từ view v_lambda_unified_sales.", "layers"))
+        if not unified_df.empty:
+            data_table(
+                [{"label": "Nguồn tầng", "hl": True}, {"label": "Lượt mua", "align": "right"},
+                 {"label": "Doanh thu", "align": "right"}, {"label": "Kỳ dữ liệu"}],
+                [[(r.layer_source, r.layer_source), (r.purchase_count, f"{int(r.purchase_count):,}"),
+                  (r.total_revenue, f"${float(r.total_revenue):,.2f}"), (str(r.latest_period), str(r.latest_period))]
+                 for r in unified_df.itertuples()],
+                page_size=4,
+            )
+        else:
+            st.info("Chưa có dữ liệu cho view hợp nhất Lambda.")
+    with q_col, panel():
+        html(ui.card_head("Mẫu bản ghi cách ly (Quarantine / DLQ)", "Các bản ghi lỗi, poison pill, clock skew bị chặn lại để kiểm toán.", "shield"))
+        if not quarantine_df.empty:
+            q_summary = quarantine_df.groupby(["source_layer", "rejection_reason"], as_index=False).size().sort_values("size", ascending=False)
+            data_table(
+                [{"label": "Tầng nguồn"}, {"label": "Lý do loại / cờ cảnh báo", "hl": True}, {"label": "Số mẫu lưu", "align": "right"}],
+                [[(r.source_layer, r.source_layer), (r.rejection_reason, r.rejection_reason), (r.size, f"{int(r.size):,}")]
+                 for r in q_summary.itertuples()],
                 page_size=6,
             )
+        else:
+            st.info("Không có bản ghi lỗi trong bảng cách ly.")
 
     html(
         '<div class="foot"><span><b>IT4931 · Lưu trữ và Xử lý Dữ liệu Lớn</b> · GVHD: TS. Vũ Tuyết Trinh</span>'
@@ -587,8 +621,9 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
             chart(fig, 380)
             lead = top10_df.sort_values("total_revenue").iloc[-1]
             best_margin = top10_df.loc[top10_df["profit_margin_pct"].idxmax()]
+            top10_sum = max(1.0, float(top10_df["total_revenue"].sum()))
             html(ui.insight(
-                f"<b>{ui.esc(lead['product_name'])}</b> chiếm <b>{lead['total_revenue'] * 100 / top10_df['total_revenue'].sum():.1f}%</b> "
+                f"<b>{ui.esc(lead['product_name'])}</b> chiếm <b>{lead['total_revenue'] * 100 / top10_sum:.1f}%</b> "
                 f"doanh thu của nhóm Top 10; biên lợi nhuận cao nhất thuộc <b>{ui.esc(best_margin['product_name'])}</b> "
                 f"({best_margin['profit_margin_pct']:.1f}%)."
             ))
@@ -672,11 +707,13 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
 def regenerate_clickstream() -> None:
     db = get_db_client()
     gen = ClickstreamEventGenerator(seed=int(pd.Timestamp.now().timestamp()) % 10000)
-    events = gen.generate_batch(count=1800, step_ms=100)
+    events = gen.generate_batch(count=1800, step_ms=100, inject_edge_cases=True)
     proc = ClickstreamStreamProcessor(db_client=db)
     proc.process_clickstream_events_windowed(events)
+    if not proc.last_quarantine_df.empty:
+        db.write_dataframe(proc.last_quarantine_df, "quarantine_records", if_exists="append")
     load_serving_tables.clear()
-    st.session_state["_toast"] = "Đã cập nhật cửa sổ trượt 1m/10s từ luồng clickstream mới."
+    st.session_state["_toast"] = "Đã cập nhật cửa sổ trượt 1m/10s từ luồng clickstream mới (kèm dữ liệu biên)."
 
 
 def sliding_window_svg(overlap: int) -> str:
@@ -786,6 +823,9 @@ def render_streaming(t: Dict[str, pd.DataFrame]) -> None:
                    label_visibility="collapsed", key="s_range")
     minutes = {"10 phút cuối": 10, "5 phút cuối": 5}.get(rng)
     view = sw if minutes is None else sw[sw["ws"] >= sw["ws"].max() - pd.Timedelta(minutes=minutes)]
+    if view.empty:
+        st.info("Không có cửa sổ trượt nào trong phạm vi thời gian đã chọn.")
+        return
     cat_view = stream_cat_df
     if minutes is not None and not stream_cat_df.empty:
         cat_view = stream_cat_df[pd.to_datetime(stream_cat_df["window_start"]) >= view["ws"].min()]
@@ -983,7 +1023,7 @@ def render_benchmark(t: Dict[str, pd.DataFrame]) -> None:
         html(ui.card_head("Thời gian thực thi", "Giây · thấp hơn là tốt hơn.", "clock"))
         chart(benchmark_metric_chart(bd, "execution_time_sec", "s", ".3f", "Thời gian (s)"), 320)
     with c2, panel():
-        html(ui.card_head("Dung lượng đọc (Bytes read)", "MB · thấp hơn là tốt hơn. Với Parquet đây là ước lượng theo số cột và độ chọn lọc.", "download"))
+        html(ui.card_head("Dung lượng đọc (Bytes read)", "MB · thấp hơn là tốt hơn. Với Parquet đo trực tiếp từ metadata Column Chunk & Row Group.", "download"))
         chart(benchmark_metric_chart(bd, "bytes_read_mb", "", ".2f", "MB"), 320)
     with c3, panel():
         html(ui.card_head("Bộ nhớ RAM", "MB · RSS của tiến trình sau khi chạy truy vấn.", "cpu"))

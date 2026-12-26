@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 import psutil
 import pyarrow as pa
@@ -30,6 +33,149 @@ import pyarrow.parquet as pq
 from src.config import HDFS_CONFIG, LOCAL_DATA_DIR, HDFSConfig
 
 logger = logging.getLogger(__name__)
+
+VALID_ORDER_STATUSES = ("Completed", "Processing", "Cancelled", "Returned", "Refunded")
+STATUS_PRIORITY: Dict[str, int] = {
+    "Refunded": 5,
+    "Returned": 4,
+    "Cancelled": 3,
+    "Completed": 2,
+    "Processing": 1,
+}
+MIN_VALID_YEAR = 2015
+MAX_VALID_YEAR = 2026
+MAX_REASONABLE_PRICE = 100_000.0
+MAX_QUARANTINE_SAMPLES = 500
+MAX_SAMPLES_PER_REASON = 100
+
+
+def _decode_stat_val(val: Any) -> Any:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="ignore")
+    return val
+
+
+def _row_group_matches_filters(
+    rg_meta: Any,
+    col_index: Dict[str, int],
+    filters: Optional[List[Tuple[str, str, Any]]],
+) -> bool:
+    """Evaluate Parquet Row Group min/max statistics against simple pushdown predicates."""
+    if not filters:
+        return True
+    for col, op, target in filters:
+        if col not in col_index:
+            continue
+        stats = rg_meta.column(col_index[col]).statistics
+        if stats is None or not stats.has_min_max:
+            continue
+        rg_min = _decode_stat_val(stats.min)
+        rg_max = _decode_stat_val(stats.max)
+        try:
+            if op == "==":
+                if target < rg_min or target > rg_max:
+                    return False
+            elif op == ">":
+                if rg_max <= target:
+                    return False
+            elif op == ">=":
+                if rg_max < target:
+                    return False
+            elif op == "<":
+                if rg_min >= target:
+                    return False
+            elif op == "<=":
+                if rg_min > target:
+                    return False
+            elif op == "in" and isinstance(target, (list, tuple, set)) and target:
+                if all(t < rg_min or t > rg_max for t in target):
+                    return False
+        except TypeError:
+            # Incompatible comparison types: conservatively keep the row group
+            continue
+    return True
+
+
+def measure_parquet_scan_stats(
+    parquet_files: List[Path],
+    projected_columns: List[str],
+    filters: Optional[List[Tuple[str, str, Any]]] = None,
+) -> Tuple[float, int, int, int]:
+    """
+    Measure exact compressed bytes read and rows scanned from Parquet Footer metadata
+    after applying Column Projection and Row Group min/max Predicate Pushdown.
+    Returns `(bytes_read_mb, rows_scanned, row_groups_scanned, row_groups_total)`.
+    """
+    total_bytes = 0
+    rows_scanned = 0
+    rgs_scanned = 0
+    rgs_total = 0
+
+    for fpath in parquet_files:
+        pf = pq.ParquetFile(fpath)
+        meta = pf.metadata
+        col_index = {meta.schema.column(i).name: i for i in range(meta.num_columns)}
+        # Include Parquet footer/metadata overhead conservatively
+        total_bytes += meta.serialized_size
+
+        for rg_i in range(meta.num_row_groups):
+            rgs_total += 1
+            rg = meta.row_group(rg_i)
+            if not _row_group_matches_filters(rg, col_index, filters):
+                continue
+            rgs_scanned += 1
+            rows_scanned += rg.num_rows
+            for col in projected_columns:
+                if col in col_index:
+                    total_bytes += rg.column(col_index[col]).total_compressed_size
+
+    return total_bytes / (1024 * 1024), rows_scanned, rgs_scanned, rgs_total
+
+
+def _atomic_replace_directory(staging_dir: Path, target_dir: Path) -> None:
+    """
+    Atomically swap `staging_dir` into `target_dir` so a mid-write crash never wipes
+    existing Partitioned Parquet data. Rolls back automatically if the swap fails.
+    """
+    backup_dir = target_dir.with_name(f".{target_dir.name}.bak_{uuid.uuid4().hex[:8]}")
+    had_existing = target_dir.exists()
+    try:
+        if had_existing:
+            target_dir.rename(backup_dir)
+        staging_dir.rename(target_dir)
+    except Exception:
+        if had_existing and backup_dir.exists() and not target_dir.exists():
+            backup_dir.rename(target_dir)
+        raise
+    else:
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def _format_quarantine_samples(
+    df: pd.DataFrame,
+    source_layer: str,
+    reason: str,
+    key_col: str,
+    max_samples: int = MAX_SAMPLES_PER_REASON,
+) -> List[Dict[str, Any]]:
+    if df.empty:
+        return []
+    sample_df = df.head(max_samples)
+    rows: List[Dict[str, Any]] = []
+    for rec in sample_df.to_dict(orient="records"):
+        key_val = rec.get(key_col)
+        rows.append(
+            {
+                "source_layer": source_layer,
+                "rejection_reason": reason,
+                "record_key": None if pd.isna(key_val) else str(key_val)[:128],
+                "raw_payload": str(
+                    {k: (None if pd.isna(v) else v) for k, v in rec.items() if k != "event_ts"}
+                )[:1000],
+            }
+        )
+    return rows
 
 
 def build_spark_session(
@@ -90,6 +236,9 @@ class HDFSStorageManager:
 
     def __init__(self, config: HDFSConfig = HDFS_CONFIG) -> None:
         self.config = config
+        self.last_quarantine_df: pd.DataFrame = pd.DataFrame(
+            columns=["source_layer", "rejection_reason", "record_key", "raw_payload"]
+        )
 
     # -------------------------------------------------------------------------
     # PySpark Distributed Implementation (HDFS Cluster / Spark Master-Worker)
@@ -103,13 +252,15 @@ class HDFSStorageManager:
     ) -> pd.DataFrame:
         """
         Execute the full Raw -> Refined -> Partitioned pipeline on Apache Spark:
-        1. Reads raw CSV transactions from HDFS Raw Layer.
-        2. Cleanses dirty data (Veracity: missing Category, Price <= 0, duplicate Order_ID).
+        1. Reads raw CSV transactions & products catalog from HDFS Raw Layer.
+        2. Cleanses dirty data (Veracity: required keys, UTC-aware timestamp & year range,
+           finite Price bounds, Order_Status enum, catalog-backed Category imputation,
+           and deterministic Order_ID deduplication via Window priority/recency).
         3. Writes Unpartitioned Parquet (Snappy) to Refined Layer (`/data/refined/...`).
         4. Writes Partitioned Parquet (`year=/month=/`) to Partitioned Layer (`/data/partitioned/...`).
         5. Processes Clickstream JSON logs into Partitioned Parquet (`year=/month=/event_type=/`).
         """
-        from pyspark.sql import functions as F
+        from pyspark.sql import Window, functions as F
         from pyspark.sql.types import DoubleType, StringType, StructField, StructType
 
         tx_src = raw_tx_csv_path or self.config.raw_transactions_csv_path
@@ -129,38 +280,105 @@ class HDFSStorageManager:
         )
 
         raw_df = spark.read.csv(tx_src, header=True, schema=tx_schema)
+        prod_df = spark.read.csv(prod_src, header=True, inferSchema=True)
         total_raw = raw_df.count()
 
-        # Veracity checks & cleansing
-        missing_cat_count = raw_df.filter(
+        # 1. Required keys check
+        missing_key_cond = (
+            F.col("Order_ID").isNull()
+            | (F.trim(F.col("Order_ID")) == "")
+            | F.col("Customer_ID").isNull()
+            | (F.trim(F.col("Customer_ID")) == "")
+            | F.col("Product_ID").isNull()
+            | (F.trim(F.col("Product_ID")) == "")
+        )
+        missing_key_count = raw_df.filter(missing_key_cond).count()
+        keyed_df = raw_df.filter(~missing_key_cond)
+        after_keys = total_raw - missing_key_count
+
+        # 2. Timestamp validity & year range check (strips optional ' UTC' suffix)
+        ts_clean_df = keyed_df.withColumn(
+            "event_ts",
+            F.to_timestamp(
+                F.regexp_replace(F.trim(F.col("Timestamp")), r"\s+UTC$", ""),
+                "yyyy-MM-dd HH:mm:ss",
+            ),
+        )
+        invalid_ts_cond = (
+            F.col("event_ts").isNull()
+            | (F.year("event_ts") < MIN_VALID_YEAR)
+            | (F.year("event_ts") > MAX_VALID_YEAR)
+        )
+        invalid_ts_count = ts_clean_df.filter(invalid_ts_cond).count()
+        valid_ts_df = ts_clean_df.filter(~invalid_ts_cond)
+        after_ts = after_keys - invalid_ts_count
+
+        # 3. Price validity check (finite, > 0, <= MAX_REASONABLE_PRICE)
+        invalid_price_cond = (
+            F.col("Price").isNull()
+            | F.isnan(F.col("Price"))
+            | (F.col("Price") <= 0)
+            | (F.col("Price") > MAX_REASONABLE_PRICE)
+        )
+        invalid_price_count = valid_ts_df.filter(invalid_price_cond).count()
+        valid_price_df = valid_ts_df.filter(~invalid_price_cond)
+        after_price = after_ts - invalid_price_count
+
+        # 4. Order_Status enum check
+        invalid_status_cond = F.col("Order_Status").isNull() | (
+            ~F.col("Order_Status").isin(list(VALID_ORDER_STATUSES))
+        )
+        invalid_status_count = valid_price_df.filter(invalid_status_cond).count()
+        valid_status_df = valid_price_df.filter(~invalid_status_cond)
+        after_status = after_price - invalid_status_count
+
+        # 5. Catalog-backed Category imputation (fallback to 'uncategorized', never smartphone)
+        missing_cat_count = valid_status_df.filter(
             F.col("Category").isNull() | (F.trim(F.col("Category")) == "")
         ).count()
-        invalid_price_count = raw_df.filter(
-            F.col("Price").isNull() | (F.col("Price") <= 0)
-        ).count()
-
-        valid_price_df = raw_df.filter(F.col("Price").isNotNull() & (F.col("Price") > 0))
-        imputed_cat_df = valid_price_df.withColumn(
+        prod_cat_lookup = prod_df.select(
+            F.col("Product_ID").alias("_lookup_prod_id"),
+            F.col("Category").alias("_catalog_category"),
+        ).dropDuplicates(["_lookup_prod_id"])
+        joined_df = valid_status_df.join(
+            F.broadcast(prod_cat_lookup),
+            valid_status_df["Product_ID"] == prod_cat_lookup["_lookup_prod_id"],
+            how="left",
+        )
+        orphan_prod_count = joined_df.filter(F.col("_lookup_prod_id").isNull()).count()
+        imputed_cat_df = joined_df.withColumn(
             "Category",
             F.when(
                 F.col("Category").isNull() | (F.trim(F.col("Category")) == ""),
-                F.lit("electronics.smartphone"),
+                F.coalesce(F.col("_catalog_category"), F.lit("uncategorized")),
             ).otherwise(F.col("Category")),
-        )
-        dedup_df = imputed_cat_df.dropDuplicates(["Order_ID"])
-        clean_count = dedup_df.count()
-        dup_filtered = max(0, total_raw - invalid_price_count - clean_count)
+        ).drop("_lookup_prod_id", "_catalog_category")
 
-        enriched_df = (
-            dedup_df.withColumn("event_ts", F.to_timestamp(F.col("Timestamp"), "yyyy-MM-dd HH:mm:ss"))
-            .filter(F.col("event_ts").isNotNull())
-            .withColumn("year", F.year("event_ts"))
-            .withColumn("month", F.month("event_ts"))
+        # 6. Deterministic Order_ID deduplication (status priority desc, event_ts desc)
+        prio_expr = (
+            F.when(F.col("Order_Status") == "Refunded", 5)
+            .when(F.col("Order_Status") == "Returned", 4)
+            .when(F.col("Order_Status") == "Cancelled", 3)
+            .when(F.col("Order_Status") == "Completed", 2)
+            .otherwise(1)
+        )
+        dedup_win = Window.partitionBy("Order_ID").orderBy(prio_expr.desc(), F.col("event_ts").desc())
+        dedup_df = (
+            imputed_cat_df.withColumn("_rn", F.row_number().over(dedup_win))
+            .filter(F.col("_rn") == 1)
+            .drop("_rn")
+        )
+        clean_count = dedup_df.count()
+        dup_filtered = max(0, after_status - clean_count)
+
+        enriched_df = dedup_df.withColumn("year", F.year("event_ts")).withColumn(
+            "month", F.month("event_ts")
         )
 
         # 2. Refined Data Layer: Unpartitioned Parquet + Snappy (coalesced to prevent small files)
         (
-            enriched_df.coalesce(4)
+            enriched_df.drop("event_ts")
+            .coalesce(4)
             .write.mode("overwrite")
             .option("compression", self.config.parquet_compression)
             .option("parquet.block.size", self.config.parquet_row_group_size_bytes)
@@ -169,7 +387,8 @@ class HDFSStorageManager:
 
         # 3. Partitioned Data Layer: Partitioned by year=/month=/
         (
-            enriched_df.repartition("year", "month")
+            enriched_df.drop("event_ts")
+            .repartition("year", "month")
             .write.mode("overwrite")
             .partitionBy("year", "month")
             .option("compression", self.config.parquet_compression)
@@ -178,7 +397,6 @@ class HDFSStorageManager:
         )
 
         # Transform Products Catalog to Refined Parquet
-        prod_df = spark.read.csv(prod_src, header=True, inferSchema=True)
         (
             prod_df.coalesce(1)
             .write.mode("overwrite")
@@ -191,10 +409,20 @@ class HDFSStorageManager:
             click_df = spark.read.json(click_src)
             click_enriched = (
                 click_df.withColumn(
-                    "event_ts", F.to_timestamp(F.col("timestamp"), "yyyy-MM-dd HH:mm:ss")
+                    "event_ts",
+                    F.to_timestamp(
+                        F.regexp_replace(F.trim(F.col("timestamp")), r"\s+UTC$", ""),
+                        "yyyy-MM-dd HH:mm:ss",
+                    ),
+                )
+                .filter(
+                    F.col("event_ts").isNotNull()
+                    & F.col("event_type").isNotNull()
+                    & (F.trim(F.col("event_type")) != "")
                 )
                 .withColumn("year", F.year("event_ts"))
                 .withColumn("month", F.month("event_ts"))
+                .drop("event_ts")
             )
             (
                 click_enriched.repartition("year", "month", "event_type")
@@ -204,32 +432,65 @@ class HDFSStorageManager:
                 .parquet(self.config.partitioned_clickstream_path)
             )
         except Exception as exc:
-            logger.warning("Clickstream JSON batch transform skipped: %s", exc)
+            logger.error("Clickstream JSON batch transform failed at %s: %s", click_src, exc)
 
+        denom = max(1, total_raw)
         quality_rows = [
             {
-                "check_name": "Missing Category Imputation",
+                "check_name": "Missing Required Keys Filter",
                 "raw_records_count": total_raw,
-                "invalid_records_filtered": missing_cat_count,
-                "clean_records_retained": total_raw,
-                "defect_rate_pct": round(missing_cat_count * 100.0 / max(1, total_raw), 3),
-                "resolution_method": "Imputed NULL Category using default catalog category",
+                "invalid_records_filtered": missing_key_count,
+                "clean_records_retained": after_keys,
+                "defect_rate_pct": round(missing_key_count * 100.0 / denom, 3),
+                "resolution_method": "Quarantined rows with NULL/blank Order_ID, Customer_ID, or Product_ID",
             },
             {
-                "check_name": "Invalid/Negative Price Filter",
+                "check_name": "Invalid/Out-of-Range Timestamp Filter",
+                "raw_records_count": total_raw,
+                "invalid_records_filtered": invalid_ts_count,
+                "clean_records_retained": after_ts,
+                "defect_rate_pct": round(invalid_ts_count * 100.0 / denom, 3),
+                "resolution_method": f"Dropped unparseable timestamps or year outside [{MIN_VALID_YEAR}, {MAX_VALID_YEAR}]",
+            },
+            {
+                "check_name": "Invalid/Negative/Outlier Price Filter",
                 "raw_records_count": total_raw,
                 "invalid_records_filtered": invalid_price_count,
-                "clean_records_retained": total_raw - invalid_price_count,
-                "defect_rate_pct": round(invalid_price_count * 100.0 / max(1, total_raw), 3),
-                "resolution_method": "Filtered out records with Price <= 0 or NULL",
+                "clean_records_retained": after_price,
+                "defect_rate_pct": round(invalid_price_count * 100.0 / denom, 3),
+                "resolution_method": f"Filtered NULL, NaN, <= 0, or > {MAX_REASONABLE_PRICE:,.0f} Price",
+            },
+            {
+                "check_name": "Invalid Order_Status Enum Filter",
+                "raw_records_count": total_raw,
+                "invalid_records_filtered": invalid_status_count,
+                "clean_records_retained": after_status,
+                "defect_rate_pct": round(invalid_status_count * 100.0 / denom, 3),
+                "resolution_method": "Quarantined records outside allowed 5 Order_Status values",
+            },
+            {
+                "check_name": "Missing Category Imputation (Catalog)",
+                "raw_records_count": total_raw,
+                "invalid_records_filtered": missing_cat_count,
+                "clean_records_retained": after_status,
+                "defect_rate_pct": round(missing_cat_count * 100.0 / denom, 3),
+                "resolution_method": "Imputed via products_catalog LEFT JOIN (fallback: 'uncategorized')",
+            },
+            {
+                "check_name": "Orphan Product_ID Flag (Audit)",
+                "raw_records_count": total_raw,
+                "invalid_records_filtered": orphan_prod_count,
+                "clean_records_retained": after_status,
+                "defect_rate_pct": round(orphan_prod_count * 100.0 / denom, 3),
+                "resolution_method": "Retained for revenue audit; preserved via LEFT JOIN in Top 10",
             },
             {
                 "check_name": "Duplicate Order_ID Deduplication",
                 "raw_records_count": total_raw,
                 "invalid_records_filtered": dup_filtered,
                 "clean_records_retained": clean_count,
-                "defect_rate_pct": round(dup_filtered * 100.0 / max(1, total_raw), 3),
-                "resolution_method": "Removed duplicate Order_ID entries via Spark dropDuplicates",
+                "defect_rate_pct": round(dup_filtered * 100.0 / denom, 3),
+                "resolution_method": "Kept highest Order_Status priority & latest timestamp via Spark Window",
             },
         ]
         return pd.DataFrame(quality_rows)
@@ -245,134 +506,344 @@ class HDFSStorageManager:
         base_data_dir: Path = LOCAL_DATA_DIR,
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """
-        Execute the exact 3-Layer HDFS Storage Pipeline using PyArrow + Snappy:
+        Execute the hardened 3-Layer HDFS Storage Pipeline using PyArrow + Snappy:
         1. Raw Layer (`data/raw/`): CSV & JSON files.
         2. Refined Layer (`data/refined/`): Cleaned Unpartitioned Parquet + Snappy compression.
-        3. Partitioned Layer (`data/partitioned/`):
-           - Transactions partitioned by `year=/month=/`
-           - Clickstream partitioned by `year=/month=/event_type=/`
+        3. Partitioned Layer (`data/partitioned/`): Atomically swapped partitioned Parquet.
+        Populates `self.last_quarantine_df` with rejected/duplicate/anomaly sample records.
         Returns `(clean_transactions_df, data_quality_report_df, storage_comparison_df)`.
         """
         logger.info("Reading raw CSV transactions from %s...", raw_tx_csv_path)
         raw_df = pd.read_csv(raw_tx_csv_path)
+        prod_df = pd.read_csv(raw_prod_csv_path)
         total_raw = len(raw_df)
+        quarantine_samples: List[Dict[str, Any]] = []
 
-        # 1. Veracity Data Cleansing
-        missing_cat_mask = raw_df["Category"].isna() | (
-            raw_df["Category"].astype(str).str.strip() == ""
+        # 1. Required key columns check (Order_ID, Customer_ID, Product_ID)
+        missing_key_mask = pd.Series(False, index=raw_df.index)
+        for col in ("Order_ID", "Customer_ID", "Product_ID"):
+            if col in raw_df.columns:
+                missing_key_mask |= raw_df[col].isna() | (raw_df[col].astype(str).str.strip() == "")
+            else:
+                missing_key_mask |= True
+        missing_key_count = int(missing_key_mask.sum())
+        if missing_key_count > 0:
+            quarantine_samples.extend(
+                _format_quarantine_samples(
+                    raw_df.loc[missing_key_mask], "batch_etl", "missing_required_key", "Order_ID"
+                )
+            )
+        work_df = raw_df.loc[~missing_key_mask].copy()
+        after_keys = len(work_df)
+
+        # 2. Timestamp validity & range check (prevents IntCastingNaNError on NaT)
+        ts_str = work_df["Timestamp"].astype(str).str.replace(r"\s+UTC$", "", regex=True).str.strip()
+        ts_str = ts_str.where(work_df["Timestamp"].notna(), None)
+        event_ts = pd.to_datetime(ts_str, errors="coerce")
+        invalid_ts_mask = (
+            event_ts.isna()
+            | (event_ts.dt.year < MIN_VALID_YEAR)
+            | (event_ts.dt.year > MAX_VALID_YEAR)
+        )
+        invalid_ts_count = int(invalid_ts_mask.sum())
+        if invalid_ts_count > 0:
+            quarantine_samples.extend(
+                _format_quarantine_samples(
+                    work_df.loc[invalid_ts_mask], "batch_etl", "invalid_or_out_of_range_timestamp", "Order_ID"
+                )
+            )
+        work_df = work_df.loc[~invalid_ts_mask].copy()
+        work_df["event_ts"] = event_ts.loc[~invalid_ts_mask]
+        after_ts = len(work_df)
+
+        # 3. Price validity check (finite numeric, > 0, <= MAX_REASONABLE_PRICE)
+        price_num = pd.to_numeric(work_df["Price"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        invalid_price_mask = price_num.isna() | (price_num <= 0) | (price_num > MAX_REASONABLE_PRICE)
+        invalid_price_count = int(invalid_price_mask.sum())
+        if invalid_price_count > 0:
+            quarantine_samples.extend(
+                _format_quarantine_samples(
+                    work_df.loc[invalid_price_mask], "batch_etl", "invalid_or_outlier_price", "Order_ID"
+                )
+            )
+        work_df = work_df.loc[~invalid_price_mask].copy()
+        work_df["Price"] = price_num.loc[~invalid_price_mask].astype("float64")
+        after_price = len(work_df)
+
+        # 4. Order_Status enum validation
+        status_clean = work_df["Order_Status"].astype(str).str.strip()
+        invalid_status_mask = work_df["Order_Status"].isna() | (~status_clean.isin(VALID_ORDER_STATUSES))
+        invalid_status_count = int(invalid_status_mask.sum())
+        if invalid_status_count > 0:
+            quarantine_samples.extend(
+                _format_quarantine_samples(
+                    work_df.loc[invalid_status_mask], "batch_etl", "invalid_order_status", "Order_ID"
+                )
+            )
+        work_df = work_df.loc[~invalid_status_mask].copy()
+        work_df["Order_Status"] = status_clean.loc[~invalid_status_mask]
+        after_status = len(work_df)
+
+        # 5. Catalog-backed Category imputation (never silently assigns 'electronics.smartphone')
+        prod_cat_map = (
+            prod_df.dropna(subset=["Product_ID"])
+            .drop_duplicates(subset=["Product_ID"], keep="first")
+            .set_index("Product_ID")["Category"]
+            .to_dict()
+        )
+        missing_cat_mask = work_df["Category"].isna() | (
+            work_df["Category"].astype(str).str.strip() == ""
         )
         missing_cat_count = int(missing_cat_mask.sum())
-        raw_df.loc[missing_cat_mask, "Category"] = "electronics.smartphone"
+        if missing_cat_count > 0:
+            imputed_vals = work_df.loc[missing_cat_mask, "Product_ID"].map(prod_cat_map).fillna("uncategorized")
+            work_df["Category"] = work_df["Category"].astype(object)
+            work_df.loc[missing_cat_mask, "Category"] = imputed_vals.to_numpy()
 
-        invalid_price_mask = raw_df["Price"].isna() | (raw_df["Price"] <= 0)
-        invalid_price_count = int(invalid_price_mask.sum())
-        valid_df = raw_df.loc[~invalid_price_mask].copy()
+        orphan_mask = ~work_df["Product_ID"].isin(prod_cat_map)
+        orphan_prod_count = int(orphan_mask.sum())
+        if orphan_prod_count > 0:
+            quarantine_samples.extend(
+                _format_quarantine_samples(
+                    work_df.loc[orphan_mask], "batch_etl", "orphan_product_id_retained", "Product_ID"
+                )
+            )
 
-        before_dedup = len(valid_df)
-        clean_df = valid_df.drop_duplicates(subset=["Order_ID"], keep="first").copy()
-        dup_count = before_dedup - len(clean_df)
+        # 6. Deterministic Order_ID deduplication: highest status priority, then latest event_ts
+        if not work_df.empty:
+            work_df["_status_prio"] = work_df["Order_Status"].map(STATUS_PRIORITY).fillna(0).astype("int8")
+            work_df = work_df.sort_values(
+                ["Order_ID", "_status_prio", "event_ts"], ascending=[True, False, False]
+            )
+            dup_mask = work_df.duplicated(subset=["Order_ID"], keep="first")
+            dup_count = int(dup_mask.sum())
+            if dup_count > 0:
+                quarantine_samples.extend(
+                    _format_quarantine_samples(
+                        work_df.loc[dup_mask].drop(columns=["_status_prio"]),
+                        "batch_etl",
+                        "duplicate_order_id_superseded",
+                        "Order_ID",
+                    )
+                )
+            clean_df = work_df.loc[~dup_mask].drop(columns=["_status_prio"]).copy()
+        else:
+            dup_count = 0
+            clean_df = work_df.copy()
+
         clean_count = len(clean_df)
+        if not clean_df.empty:
+            clean_df["year"] = clean_df["event_ts"].dt.year.astype("int32")
+            clean_df["month"] = clean_df["event_ts"].dt.month.astype("int32")
+            # Sort by Category & Price within year/month so Parquet Row Group min/max statistics
+            # enable high-efficiency Predicate Pushdown & Dictionary/RLE compression (Note 3 Slide 43)
+            clean_df = clean_df.sort_values(
+                ["year", "month", "Category", "Price"], ascending=[True, True, True, True]
+            ).reset_index(drop=True)
+        else:
+            clean_df["year"] = pd.Series(dtype="int32")
+            clean_df["month"] = pd.Series(dtype="int32")
 
-        clean_df["event_ts"] = pd.to_datetime(clean_df["Timestamp"], errors="coerce")
-        clean_df["year"] = clean_df["event_ts"].dt.year.astype("int32")
-        clean_df["month"] = clean_df["event_ts"].dt.month.astype("int32")
-
-        # Sort by Category & Price within year/month so Parquet Row Group min/max statistics
-        # enable high-efficiency Predicate Pushdown & Dictionary/RLE compression (Note 3 Slide 43)
-        clean_df = clean_df.sort_values(
-            ["year", "month", "Category", "Price"], ascending=[True, True, True, True]
-        ).reset_index(drop=True)
+        self.last_quarantine_df = (
+            pd.DataFrame(quarantine_samples[:MAX_QUARANTINE_SAMPLES])
+            if quarantine_samples
+            else pd.DataFrame(columns=["source_layer", "rejection_reason", "record_key", "raw_payload"])
+        )
 
         # 2. Write Refined Unpartitioned Parquet (Snappy compression, Dictionary encoding)
         refined_unpart_dir = base_data_dir / "refined" / "transactions_parquet_unpartitioned"
         refined_unpart_dir.mkdir(parents=True, exist_ok=True)
         unpart_file = refined_unpart_dir / "part-00000.snappy.parquet"
 
-        table = pa.Table.from_pandas(clean_df.drop(columns=["event_ts"]), preserve_index=False)
+        tx_out_cols = [
+            "Order_ID",
+            "Customer_ID",
+            "Product_ID",
+            "Price",
+            "Category",
+            "Order_Status",
+            "Timestamp",
+            "year",
+            "month",
+        ]
+        tx_arrow_schema = pa.schema(
+            [
+                ("Order_ID", pa.string()),
+                ("Customer_ID", pa.string()),
+                ("Product_ID", pa.string()),
+                ("Price", pa.float64()),
+                ("Category", pa.string()),
+                ("Order_Status", pa.string()),
+                ("Timestamp", pa.string()),
+                ("year", pa.int32()),
+                ("month", pa.int32()),
+            ]
+        )
+        out_df = clean_df[tx_out_cols].copy()
+        table = pa.Table.from_pandas(out_df, schema=tx_arrow_schema, preserve_index=False)
+
+        tmp_unpart = unpart_file.with_name(f".{unpart_file.name}.tmp_{uuid.uuid4().hex[:8]}")
         pq.write_table(
             table,
-            unpart_file,
+            tmp_unpart,
             compression="snappy",
             use_dictionary=True,
             data_page_size=self.config.parquet_page_size_bytes,
             row_group_size=250_000,
-            write_statistics=True,  # Crucial for Predicate Pushdown (min/max/null_count in footer)
+            write_statistics=True,
         )
+        tmp_unpart.replace(unpart_file)
 
         # Write Refined Products Catalog Parquet
-        prod_df = pd.read_csv(raw_prod_csv_path)
         refined_prod_dir = base_data_dir / "refined" / "products_parquet"
         refined_prod_dir.mkdir(parents=True, exist_ok=True)
+        prod_file = refined_prod_dir / "products_catalog.snappy.parquet"
+        tmp_prod = prod_file.with_name(f".{prod_file.name}.tmp_{uuid.uuid4().hex[:8]}")
         pq.write_table(
             pa.Table.from_pandas(prod_df, preserve_index=False),
-            refined_prod_dir / "products_catalog.snappy.parquet",
+            tmp_prod,
             compression="snappy",
             use_dictionary=True,
             write_statistics=True,
         )
+        tmp_prod.replace(prod_file)
 
-        # 3. Write Partitioned Parquet (Transactions partitioned by year=/month=/)
+        # 3. Write Partitioned Parquet atomically (Transactions partitioned by year=/month=/)
         part_tx_dir = base_data_dir / "partitioned" / "transactions_parquet_partitioned"
-        if part_tx_dir.exists():
-            for old_f in part_tx_dir.rglob("*.parquet"):
-                old_f.unlink()
-        part_tx_dir.mkdir(parents=True, exist_ok=True)
+        part_tx_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_tx_dir = part_tx_dir.with_name(f".{part_tx_dir.name}.staging_{uuid.uuid4().hex[:8]}")
+        staging_tx_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if not out_df.empty:
+                pq.write_to_dataset(
+                    table,
+                    root_path=str(staging_tx_dir),
+                    partition_cols=["year", "month"],
+                    compression="snappy",
+                    use_dictionary=True,
+                    write_statistics=True,
+                )
+            _atomic_replace_directory(staging_tx_dir, part_tx_dir)
+        except Exception:
+            shutil.rmtree(staging_tx_dir, ignore_errors=True)
+            raise
 
-        pq.write_to_dataset(
-            table,
-            root_path=str(part_tx_dir),
-            partition_cols=["year", "month"],
-            compression="snappy",
-            use_dictionary=True,
-            write_statistics=True,
+        # 4. Write Partitioned Clickstream Parquet atomically (year=/month=/event_type=/)
+        if raw_click_json_path and raw_click_json_path.exists():
+            try:
+                click_df = pd.read_json(raw_click_json_path, lines=True)
+            except ValueError as exc:
+                logger.warning("Failed to parse clickstream JSON %s: %s", raw_click_json_path, exc)
+                click_df = pd.DataFrame()
+            if not click_df.empty and {"timestamp", "event_type"}.issubset(click_df.columns):
+                click_ts_str = (
+                    click_df["timestamp"].astype(str).str.replace(r"\s+UTC$", "", regex=True).str.strip()
+                )
+                click_ts = pd.to_datetime(click_ts_str, errors="coerce")
+                valid_click_mask = (
+                    click_ts.notna()
+                    & click_df["event_type"].notna()
+                    & (click_df["event_type"].astype(str).str.strip() != "")
+                )
+                invalid_click_count = int((~valid_click_mask).sum())
+                if invalid_click_count > 0:
+                    quarantine_samples.extend(
+                        _format_quarantine_samples(
+                            click_df.loc[~valid_click_mask],
+                            "clickstream_etl",
+                            "invalid_clickstream_timestamp_or_type",
+                            "event_id",
+                        )
+                    )
+                click_valid = click_df.loc[valid_click_mask].copy()
+                if not click_valid.empty:
+                    click_valid["year"] = click_ts.loc[valid_click_mask].dt.year.astype("int32")
+                    click_valid["month"] = click_ts.loc[valid_click_mask].dt.month.astype("int32")
+                    part_click_dir = base_data_dir / "partitioned" / "clickstream_parquet_partitioned"
+                    part_click_dir.parent.mkdir(parents=True, exist_ok=True)
+                    staging_click = part_click_dir.with_name(
+                        f".{part_click_dir.name}.staging_{uuid.uuid4().hex[:8]}"
+                    )
+                    staging_click.mkdir(parents=True, exist_ok=True)
+                    try:
+                        pq.write_to_dataset(
+                            pa.Table.from_pandas(click_valid, preserve_index=False),
+                            root_path=str(staging_click),
+                            partition_cols=["year", "month", "event_type"],
+                            compression="snappy",
+                            use_dictionary=True,
+                            write_statistics=True,
+                        )
+                        _atomic_replace_directory(staging_click, part_click_dir)
+                    except Exception:
+                        shutil.rmtree(staging_click, ignore_errors=True)
+                        raise
+
+        self.last_quarantine_df = (
+            pd.DataFrame(quarantine_samples[:MAX_QUARANTINE_SAMPLES])
+            if quarantine_samples
+            else pd.DataFrame(columns=["source_layer", "rejection_reason", "record_key", "raw_payload"])
         )
 
-        # 4. Write Partitioned Clickstream Parquet (year=/month=/event_type=/)
-        if raw_click_json_path and raw_click_json_path.exists():
-            click_df = pd.read_json(raw_click_json_path, lines=True)
-            click_ts = pd.to_datetime(click_df["timestamp"], errors="coerce")
-            click_df["year"] = click_ts.dt.year.astype("int32")
-            click_df["month"] = click_ts.dt.month.astype("int32")
-            part_click_dir = base_data_dir / "partitioned" / "clickstream_parquet_partitioned"
-            if part_click_dir.exists():
-                for old_f in part_click_dir.rglob("*.parquet"):
-                    old_f.unlink()
-            part_click_dir.mkdir(parents=True, exist_ok=True)
-            pq.write_to_dataset(
-                pa.Table.from_pandas(click_df, preserve_index=False),
-                root_path=str(part_click_dir),
-                partition_cols=["year", "month", "event_type"],
-                compression="snappy",
-                use_dictionary=True,
-                write_statistics=True,
-            )
-
-        # Build Data Quality Report (Veracity)
+        # Build sequential waterfall Data Quality Report (Veracity)
+        denom = max(1, total_raw)
         quality_df = pd.DataFrame(
             [
                 {
-                    "check_name": "Missing Category Imputation",
+                    "check_name": "Missing Required Keys Filter",
                     "raw_records_count": total_raw,
-                    "invalid_records_filtered": missing_cat_count,
-                    "clean_records_retained": total_raw,
-                    "defect_rate_pct": round(missing_cat_count * 100.0 / max(1, total_raw), 3),
-                    "resolution_method": "Imputed NULL Category using default catalog category",
+                    "invalid_records_filtered": missing_key_count,
+                    "clean_records_retained": after_keys,
+                    "defect_rate_pct": round(missing_key_count * 100.0 / denom, 3),
+                    "resolution_method": "Quarantined NULL/blank Order_ID, Customer_ID, or Product_ID",
                 },
                 {
-                    "check_name": "Invalid/Negative Price Filter",
+                    "check_name": "Invalid/Out-of-Range Timestamp Filter",
+                    "raw_records_count": total_raw,
+                    "invalid_records_filtered": invalid_ts_count,
+                    "clean_records_retained": after_ts,
+                    "defect_rate_pct": round(invalid_ts_count * 100.0 / denom, 3),
+                    "resolution_method": f"Dropped unparseable timestamps or year outside [{MIN_VALID_YEAR}, {MAX_VALID_YEAR}]",
+                },
+                {
+                    "check_name": "Invalid/Negative/Outlier Price Filter",
                     "raw_records_count": total_raw,
                     "invalid_records_filtered": invalid_price_count,
-                    "clean_records_retained": total_raw - invalid_price_count,
-                    "defect_rate_pct": round(invalid_price_count * 100.0 / max(1, total_raw), 3),
-                    "resolution_method": "Filtered out records with Price <= 0 or NULL",
+                    "clean_records_retained": after_price,
+                    "defect_rate_pct": round(invalid_price_count * 100.0 / denom, 3),
+                    "resolution_method": f"Filtered NULL, NaN, Inf, <= 0, or > {MAX_REASONABLE_PRICE:,.0f} Price",
+                },
+                {
+                    "check_name": "Invalid Order_Status Enum Filter",
+                    "raw_records_count": total_raw,
+                    "invalid_records_filtered": invalid_status_count,
+                    "clean_records_retained": after_status,
+                    "defect_rate_pct": round(invalid_status_count * 100.0 / denom, 3),
+                    "resolution_method": "Quarantined values outside allowed 5 Order_Status enums",
+                },
+                {
+                    "check_name": "Missing Category Imputation (Catalog)",
+                    "raw_records_count": total_raw,
+                    "invalid_records_filtered": missing_cat_count,
+                    "clean_records_retained": after_status,
+                    "defect_rate_pct": round(missing_cat_count * 100.0 / denom, 3),
+                    "resolution_method": "Imputed via products_catalog lookup (fallback: 'uncategorized')",
+                },
+                {
+                    "check_name": "Orphan Product_ID Flag (Audit)",
+                    "raw_records_count": total_raw,
+                    "invalid_records_filtered": orphan_prod_count,
+                    "clean_records_retained": after_status,
+                    "defect_rate_pct": round(orphan_prod_count * 100.0 / denom, 3),
+                    "resolution_method": "Retained for audit; preserved via LEFT JOIN in Top 10",
                 },
                 {
                     "check_name": "Duplicate Order_ID Deduplication",
                     "raw_records_count": total_raw,
                     "invalid_records_filtered": dup_count,
                     "clean_records_retained": clean_count,
-                    "defect_rate_pct": round(dup_count * 100.0 / max(1, total_raw), 3),
-                    "resolution_method": "Removed duplicate Order_ID entries (WORM Refined Layer)",
+                    "defect_rate_pct": round(dup_count * 100.0 / denom, 3),
+                    "resolution_method": "Kept highest Order_Status priority & latest timestamp",
                 },
             ]
         )
@@ -434,10 +905,22 @@ class HDFSStorageManager:
     ) -> pd.DataFrame:
         """
         Empirical evaluation of Parquet Row Group Size (`parquet.block.size`)
-        as proposed in Proposal Section III.1 ("Thiết lập kích thước Row Group phù hợp với
-        đặc trưng dữ liệu và cấu hình HDFS, sau đó đánh giá ảnh hưởng đến hiệu quả đọc dữ liệu qua thực nghiệm").
-        Tests 32MB, 64MB, 128MB (HDFS Block-aligned), and 256MB.
+        measuring true compressed bytes scanned from Parquet Footer metadata
+        (Column Projection + Row Group min/max Predicate Pushdown).
+        Tests 32MB, 64MB, 128MB (HDFS Block-aligned), and 256MB targets.
         """
+        expected_cols = [
+            "row_group_size_mb",
+            "write_time_sec",
+            "storage_size_mb",
+            "avg_query_time_sec",
+            "scan_volume_mb",
+            "memory_peak_mb",
+            "hdfs_block_alignment",
+        ]
+        if clean_df.empty:
+            return pd.DataFrame(columns=expected_cols)
+
         exp_dir = base_data_dir / "refined" / "rowgroup_experiments"
         exp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -445,60 +928,74 @@ class HDFSStorageManager:
         arrow_table = pa.Table.from_pandas(df_to_write, preserve_index=False)
         total_rows = len(df_to_write)
 
-        # Map target MB row group sizes to approximate row counts per row group
-        configs = [
-            (32, max(25_000, total_rows // 8), "4 Row Groups per 128MB HDFS Block (High metadata overhead)"),
-            (64, max(50_000, total_rows // 4), "2 Row Groups per 128MB HDFS Block (Balanced parallel scan)"),
-            (128, max(100_000, total_rows // 2), "1:1 Aligned with 128MB HDFS Block (Optimal I/O locality)"),
-            (256, total_rows, "Exceeds 128MB HDFS Block (Risk of cross-node network block split)"),
+        # Estimate uncompressed bytes per row to size row groups sensibly across dataset scales
+        bytes_per_row = max(1.0, arrow_table.nbytes / max(1, total_rows))
+        row_group_targets = [
+            (32, "4 Row Groups per 128MB HDFS Block (High metadata overhead)"),
+            (64, "2 Row Groups per 128MB HDFS Block (Balanced parallel scan)"),
+            (128, "1:1 Aligned with 128MB HDFS Block (Optimal I/O locality)"),
+            (256, "Exceeds 128MB HDFS Block (Risk of cross-node network block split)"),
         ]
 
         results: List[Dict[str, Any]] = []
         proc = psutil.Process(os.getpid())
+        projected_cols = ["Category", "Price", "Order_Status"]
+        pushdown_filters = [("Price", ">", 500.0), ("Order_Status", "==", "Completed")]
 
-        for rg_mb, rg_rows, alignment_note in configs:
+        for rg_mb, alignment_note in row_group_targets:
+            target_rows = int((rg_mb * 1024 * 1024) / bytes_per_row)
+            rg_rows = max(1, min(total_rows, target_rows))
             target_file = exp_dir / f"tx_rg_{rg_mb}mb.snappy.parquet"
-            t0 = time.perf_counter()
-            pq.write_table(
-                arrow_table,
-                target_file,
-                compression="snappy",
-                use_dictionary=True,
-                row_group_size=rg_rows,
-                write_statistics=True,
-            )
-            write_time = time.perf_counter() - t0
-            size_mb = target_file.stat().st_size / (1024 * 1024)
-
-            # Benchmark selective filtered read (Predicate Pushdown + Column Projection)
-            q_times = []
-            for _ in range(3):
-                qt0 = time.perf_counter()
-                _ = pq.read_table(
+            try:
+                t0 = time.perf_counter()
+                pq.write_table(
+                    arrow_table,
                     target_file,
-                    columns=["Category", "Price", "Order_Status"],
-                    filters=[("Price", ">", 500.0), ("Order_Status", "==", "Completed")],
+                    compression="snappy",
+                    use_dictionary=True,
+                    row_group_size=rg_rows,
+                    write_statistics=True,
                 )
-                q_times.append(time.perf_counter() - qt0)
+                write_time = time.perf_counter() - t0
+                size_mb = target_file.stat().st_size / (1024 * 1024)
 
-            avg_q_time = sum(q_times) / len(q_times)
-            # Effective bytes scanned is proportional to projected columns (3 of 9) & pushed filter selectivity
-            scan_vol_mb = size_mb * (3.0 / 9.0) * (0.88 if rg_mb <= 128 else 1.0)
-            mem_mb = proc.memory_info().rss / (1024 * 1024)
+                # Warm-up read to reduce cold page-cache bias
+                _ = pq.read_table(target_file, columns=projected_cols, filters=pushdown_filters)
 
-            results.append(
-                {
-                    "row_group_size_mb": rg_mb,
-                    "write_time_sec": round(write_time, 3),
-                    "storage_size_mb": round(size_mb, 2),
-                    "avg_query_time_sec": round(avg_q_time, 4),
-                    "scan_volume_mb": round(scan_vol_mb, 3),
-                    "memory_peak_mb": round(mem_mb, 2),
-                    "hdfs_block_alignment": alignment_note,
-                }
-            )
-            if target_file.exists():
-                target_file.unlink()
+                q_times = []
+                for _ in range(3):
+                    qt0 = time.perf_counter()
+                    _ = pq.read_table(target_file, columns=projected_cols, filters=pushdown_filters)
+                    q_times.append(time.perf_counter() - qt0)
+
+                avg_q_time = sum(q_times) / len(q_times)
+                scan_vol_mb, _, rgs_scanned, rgs_total = measure_parquet_scan_stats(
+                    [target_file], projected_cols, pushdown_filters
+                )
+                mem_mb = proc.memory_info().rss / (1024 * 1024)
+
+                if size_mb < rg_mb:
+                    detail_note = (
+                        f"{alignment_note} [dataset {size_mb:.1f}MB < {rg_mb}MB; "
+                        f"actual {rgs_scanned}/{rgs_total} RGs scanned]"
+                    )
+                else:
+                    detail_note = f"{alignment_note} [actual {rgs_scanned}/{rgs_total} RGs scanned]"
+
+                results.append(
+                    {
+                        "row_group_size_mb": rg_mb,
+                        "write_time_sec": round(write_time, 3),
+                        "storage_size_mb": round(size_mb, 2),
+                        "avg_query_time_sec": round(avg_q_time, 4),
+                        "scan_volume_mb": round(scan_vol_mb, 3),
+                        "memory_peak_mb": round(mem_mb, 2),
+                        "hdfs_block_alignment": detail_note,
+                    }
+                )
+            finally:
+                if target_file.exists():
+                    target_file.unlink()
 
         return pd.DataFrame(results)
 

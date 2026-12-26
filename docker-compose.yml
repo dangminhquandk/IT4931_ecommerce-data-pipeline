@@ -26,6 +26,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
   kafka-service:
     image: confluentinc/cp-kafka:7.5.0
@@ -54,6 +55,7 @@ services:
       interval: 15s
       timeout: 10s
       retries: 5
+    restart: unless-stopped
 
   event-generator-service:
     build:
@@ -102,6 +104,7 @@ services:
       interval: 15s
       timeout: 10s
       retries: 5
+    restart: unless-stopped
 
   hdfs-datanode-service:
     image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
@@ -120,6 +123,12 @@ services:
       - hdfs_datanode_data:/hadoop/dfs/data
     networks:
       - ecommerce-bigdata-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9864"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
 
   # ============================================================================
   # 3. TẦNG XỬ LÝ (PROCESSING LAYER) - Apache Spark Master & Worker
@@ -148,6 +157,7 @@ services:
       - POSTGRES_DB=ecommerce_serving
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=postgres
+      - REQUIRE_POSTGRES=true
     ports:
       - "8080:8080"
       - "7077:7077"
@@ -159,6 +169,12 @@ services:
       - ./data:/data
     networks:
       - ecommerce-bigdata-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
 
   spark-worker-service:
     build:
@@ -180,6 +196,7 @@ services:
       - POSTGRES_DB=ecommerce_serving
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=postgres
+      - REQUIRE_POSTGRES=true
     ports:
       - "8081:8081"
     volumes:
@@ -189,6 +206,12 @@ services:
       - ./data:/data
     networks:
       - ecommerce-bigdata-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
 
   # ============================================================================
   # 4. TẦNG PHỤC VỤ (SERVING LAYER) - PostgreSQL Database
@@ -213,6 +236,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
   # ============================================================================
   # 5. TẦNG TRỰC QUAN HÓA (VISUALIZATION LAYER) - Streamlit Dashboard
@@ -239,6 +263,11 @@ services:
       - ./data:/app/data
     networks:
       - ecommerce-bigdata-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
     restart: unless-stopped
 
 networks:

@@ -157,3 +157,39 @@ CREATE TABLE IF NOT EXISTS rowgroup_experiments (
     hdfs_block_alignment VARCHAR(128) NOT NULL
 );
 
+-- ----------------------------------------------------------------------------
+-- 4. DATA QUALITY QUARANTINE & LAMBDA UNIFIED SERVING VIEW
+-- ----------------------------------------------------------------------------
+
+-- Bảng cách ly bản ghi lỗi / dữ liệu biên / poison pill (Dead Letter / Quarantine)
+CREATE TABLE IF NOT EXISTS quarantine_records (
+    quarantine_id SERIAL PRIMARY KEY,
+    source_layer VARCHAR(64) NOT NULL,
+    rejection_reason VARCHAR(128) NOT NULL,
+    record_key VARCHAR(128),
+    raw_payload TEXT,
+    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_quarantine_layer ON quarantine_records (source_layer, rejection_reason);
+
+-- Khung nhìn hợp nhất Batch View + Speed View theo đúng tinh thần Lambda Architecture
+CREATE OR REPLACE VIEW v_lambda_unified_sales AS
+SELECT
+    'Batch Layer (Historical)' AS layer_source,
+    COALESCE(SUM(completed_orders), 0) AS purchase_count,
+    ROUND(COALESCE(SUM(total_revenue), 0.0), 2) AS total_revenue,
+    MAX(
+        CAST(year AS VARCHAR(4)) || '-' ||
+        CASE WHEN month < 10 THEN '0' || CAST(month AS VARCHAR(2)) ELSE CAST(month AS VARCHAR(2)) END
+    ) AS latest_period
+FROM batch_revenue_summary
+UNION ALL
+SELECT
+    'Speed Layer (Real-Time Latest Window)' AS layer_source,
+    COALESCE(purchase_count, 0) AS purchase_count,
+    ROUND(COALESCE(gross_sales, 0.0), 2) AS total_revenue,
+    CAST(window_end AS VARCHAR(32)) AS latest_period
+FROM streaming_window_metrics
+WHERE window_end = (SELECT MAX(window_end) FROM streaming_window_metrics);
+

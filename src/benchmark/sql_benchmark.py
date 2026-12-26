@@ -4,27 +4,24 @@ Reference:
 - Proposal Section IV (KẾ HOẠCH THỰC NGHIỆM BENCHMARK SQL):
   - Workload: Filter, Group By, Multi-Table Join, Aggregate on >1M e-commerce transactions
   - Evaluation Metrics:
-    1. Execution Time (seconds)
-    2. Scan Volume / Bytes Read (MB)
-    3. CPU Utilization (%)
+    1. Execution Time (seconds) — median of 3 timed runs after 1 warm-up run (reduces OS cache bias)
+    2. Scan Volume / Bytes Read (MB) — measured directly from Parquet Footer Column Chunk metadata
+    3. CPU Utilization (%) — measured via process cpu_times delta
     4. RAM Usage (MB)
   - Storage Architectures Compared:
     (1) CSV thô (Baseline) - `/data/raw/transactions_csv`
     (2) Parquet không phân vùng (Unpartitioned Parquet) - `/data/refined/transactions_parquet_unpartitioned`
     (3) Parquet tối ưu hóa phân vùng (Optimized Partitioned Parquet) - `/data/partitioned/transactions_parquet_partitioned`
-  - Optimization Mechanisms Verified:
-    * Predicate Pushdown (Parquet Row Group min/max statistics & PushedFilters)
-    * Partition Pruning (Skipping irrelevant `year=/month=/` directories via PartitionFilters)
-    * Spark Catalyst Optimizer & Cost-Based Optimizer (CBO BroadcastHashJoin)
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import statistics
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import pandas as pd
 import psutil
@@ -33,63 +30,147 @@ import pyarrow.parquet as pq
 
 from src.config import HDFS_CONFIG, LOCAL_DATA_DIR, HDFSConfig
 from src.serving.db_client import ServingDatabaseClient
-from src.storage.hdfs_storage_manager import build_spark_session
+from src.storage.hdfs_storage_manager import build_spark_session, measure_parquet_scan_stats
 
 logger = logging.getLogger(__name__)
 
-BENCHMARK_QUERIES = [
-    {
-        "query_id": "Q1_Partition_Pruning",
-        "query_name": "Q1: Lọc theo Phân vùng Thời gian (Tháng 11/2025) + Gom nhóm Doanh thu",
-        "query_complexity": "Filter (year, month, status) + Group By + Aggregate",
-        "sql": """
-            SELECT Category, COUNT(Order_ID) AS orders, ROUND(SUM(Price), 2) AS revenue
-            FROM {table}
-            WHERE year = 2025 AND month = 11 AND Order_Status = 'Completed'
-            GROUP BY Category
-            ORDER BY revenue DESC
-        """,
-    },
-    {
-        "query_id": "Q2_Predicate_Pushdown",
-        "query_name": "Q2: Lọc chọn lọc cao (Price > 650 & Smartphone) - Predicate Pushdown",
-        "query_complexity": "Selective Filter (Price, Category) + Group By",
-        "sql": """
-            SELECT Category, Order_Status, COUNT(Order_ID) AS cnt, ROUND(AVG(Price), 2) AS avg_price
-            FROM {table}
-            WHERE Price > 650.0 AND Category = 'electronics.smartphone'
-            GROUP BY Category, Order_Status
-        """,
-    },
-    {
-        "query_id": "Q3_MultiDim_GroupBy",
-        "query_name": "Q3: Tổng hợp Đa chiều Toàn bộ Lịch sử theo Năm, Tháng, Danh mục",
-        "query_complexity": "Full-History Filter + Multi-Column Group By + Sort",
-        "sql": """
-            SELECT year, month, Category, COUNT(Order_ID) AS total_orders, ROUND(SUM(Price), 2) AS total_rev
-            FROM {table}
-            WHERE Order_Status = 'Completed'
-            GROUP BY year, month, Category
-            ORDER BY total_rev DESC
-        """,
-    },
-    {
-        "query_id": "Q4_Complex_Join_CBO",
-        "query_name": "Q4: Liên kết Bảng (Join Products Catalog) + Lọc Quý 4 + Tính Lợi nhuận Ròng",
-        "query_complexity": "Filter (Q4, Price) + Inner Join + Group By + Profit Aggregate",
-        "sql": """
-            SELECT p.Supplier_Region, p.Brand, COUNT(t.Order_ID) AS units_sold,
-                   ROUND(SUM(t.Price), 2) AS gross_revenue,
-                   ROUND(SUM(t.Price - p.Base_Cost), 2) AS net_profit
-            FROM {table} t
-            INNER JOIN products_catalog p ON t.Product_ID = p.Product_ID
-            WHERE t.year = 2025 AND t.month IN (11, 12)
-              AND t.Order_Status = 'Completed' AND t.Price > 300.0
-            GROUP BY p.Supplier_Region, p.Brand
-            ORDER BY net_profit DESC
-        """,
-    },
-]
+
+def build_benchmark_queries(
+    target_year: int = 2025,
+    target_month: int = 11,
+    q4_months: Tuple[int, ...] = (11, 12),
+) -> List[Dict[str, str]]:
+    """Build parameterized SQL benchmark workload adapted to the actual dataset years/months."""
+    months_sql = ", ".join(str(m) for m in q4_months)
+    return [
+        {
+            "query_id": "Q1_Partition_Pruning",
+            "query_name": f"Q1: Lọc theo Phân vùng Thời gian (Tháng {target_month}/{target_year}) + Gom nhóm Doanh thu",
+            "query_complexity": "Filter (year, month, status) + Group By + Aggregate",
+            "sql": f"""
+                SELECT Category, COUNT(Order_ID) AS orders, ROUND(SUM(Price), 2) AS revenue
+                FROM {{table}}
+                WHERE year = {target_year} AND month = {target_month} AND Order_Status = 'Completed'
+                GROUP BY Category
+                ORDER BY revenue DESC
+            """,
+        },
+        {
+            "query_id": "Q2_Predicate_Pushdown",
+            "query_name": "Q2: Lọc chọn lọc cao (Price > 650 & Smartphone) - Predicate Pushdown",
+            "query_complexity": "Selective Filter (Price, Category) + Group By",
+            "sql": """
+                SELECT Category, Order_Status, COUNT(Order_ID) AS cnt, ROUND(AVG(Price), 2) AS avg_price
+                FROM {table}
+                WHERE Price > 650.0 AND Category = 'electronics.smartphone'
+                GROUP BY Category, Order_Status
+            """,
+        },
+        {
+            "query_id": "Q3_MultiDim_GroupBy",
+            "query_name": "Q3: Tổng hợp Đa chiều Toàn bộ Lịch sử theo Năm, Tháng, Danh mục",
+            "query_complexity": "Full-History Filter + Multi-Column Group By + Sort",
+            "sql": """
+                SELECT year, month, Category, COUNT(Order_ID) AS total_orders, ROUND(SUM(Price), 2) AS total_rev
+                FROM {table}
+                WHERE Order_Status = 'Completed'
+                GROUP BY year, month, Category
+                ORDER BY total_rev DESC
+            """,
+        },
+        {
+            "query_id": "Q4_Complex_Join_CBO",
+            "query_name": f"Q4: Liên kết Bảng (Join Products Catalog) + Lọc tháng ({months_sql})/{target_year} + Tính Lợi nhuận Ròng",
+            "query_complexity": "Filter (period, Price) + Left Join + Group By + Profit Aggregate",
+            "sql": f"""
+                SELECT COALESCE(p.Supplier_Region, 'Unknown') AS Supplier_Region,
+                       COALESCE(p.Brand, 'Unknown') AS Brand,
+                       COUNT(t.Order_ID) AS units_sold,
+                       ROUND(SUM(t.Price), 2) AS gross_revenue,
+                       ROUND(SUM(t.Price - COALESCE(p.Base_Cost, 0.0)), 2) AS net_profit
+                FROM {{table}} t
+                LEFT JOIN products_catalog p ON t.Product_ID = p.Product_ID
+                WHERE t.year = {target_year} AND t.month IN ({months_sql})
+                  AND t.Order_Status = 'Completed' AND t.Price > 300.0
+                GROUP BY COALESCE(p.Supplier_Region, 'Unknown'), COALESCE(p.Brand, 'Unknown')
+                ORDER BY net_profit DESC
+            """,
+        },
+    ]
+
+
+# Backward-compatible default constant for imports expecting BENCHMARK_QUERIES
+BENCHMARK_QUERIES = build_benchmark_queries(2025, 11, (11, 12))
+
+
+def _detect_periods_from_partition_dir(part_dir: Path) -> Tuple[int, int, Tuple[int, ...]]:
+    """
+    Detect benchmark target `(year, month, multi_months)` from Hive-partitioned directories.
+    Prefers `(2025, 11, (11, 12))` when present; otherwise picks the largest available partition.
+    """
+    ym_sizes: Dict[Tuple[int, int], int] = {}
+    if part_dir.exists():
+        for year_dir in part_dir.glob("year=*"):
+            try:
+                y = int(year_dir.name.split("=", 1)[1])
+            except ValueError:
+                continue
+            for month_dir in year_dir.glob("month=*"):
+                try:
+                    m = int(month_dir.name.split("=", 1)[1])
+                except ValueError:
+                    continue
+                size = sum(f.stat().st_size for f in month_dir.rglob("*.parquet"))
+                ym_sizes[(y, m)] = ym_sizes.get((y, m), 0) + size
+
+    if (2025, 11) in ym_sizes:
+        q4 = tuple(m for m in (11, 12) if (2025, m) in ym_sizes) or (11,)
+        return 2025, 11, q4
+
+    if not ym_sizes:
+        return 2025, 11, (11, 12)
+
+    (best_year, best_month), _ = max(ym_sizes.items(), key=lambda kv: kv[1])
+    same_year_months = sorted(
+        ((m, sz) for (y, m), sz in ym_sizes.items() if y == best_year),
+        key=lambda kv: kv[1],
+        reverse=True,
+    )
+    multi = tuple(sorted(m for m, _ in same_year_months[:2]))
+    return best_year, best_month, multi
+
+
+def _extract_spark_scan_metrics(q_df: Any) -> Tuple[float | None, int | None]:
+    """
+    Extract real `bytesRead` and `numOutputRows` from Spark Catalyst executedPlan metrics
+    when available (Spark 3.x SQLMetrics). Returns `(None, None)` if unavailable.
+    """
+    try:
+        executed_plan = q_df._jdf.queryExecution().executedPlan()
+        leaves = executed_plan.collectLeaves()
+        total_bytes = 0
+        total_rows = 0
+        found_bytes = False
+        found_rows = False
+        it = leaves.iterator()
+        while it.hasNext():
+            leaf = it.next()
+            metrics = leaf.metrics()
+            if metrics.contains("size of files read"):
+                total_bytes += int(metrics.get("size of files read").get().value())
+                found_bytes = True
+            elif metrics.contains("bytesRead"):
+                total_bytes += int(metrics.get("bytesRead").get().value())
+                found_bytes = True
+            if metrics.contains("numOutputRows"):
+                total_rows += int(metrics.get("numOutputRows").get().value())
+                found_rows = True
+        return (
+            round(total_bytes / (1024 * 1024), 3) if found_bytes else None,
+            int(total_rows) if found_rows else None,
+        )
+    except Exception:
+        return None, None
 
 
 class SQLBenchmarkRunner:
@@ -98,7 +179,6 @@ class SQLBenchmarkRunner:
       (1) Raw CSV (Baseline)
       (2) Unpartitioned Parquet (Snappy)
       (3) Optimized Partitioned Parquet (Snappy, year=/month=/)
-    Measures Execution Time, Scan Volume (Bytes Read), CPU Utilization, and RAM Usage.
     """
 
     def __init__(
@@ -112,11 +192,15 @@ class SQLBenchmarkRunner:
     def run_pyarrow_real_benchmark(
         self,
         base_data_dir: Path = LOCAL_DATA_DIR,
+        warmup_runs: int = 1,
+        timed_runs: int = 3,
     ) -> pd.DataFrame:
         """
-        Execute the real I/O & query benchmark over the local Raw CSV, Unpartitioned Parquet,
-        and Partitioned Parquet datasets on disk, recording actual wall-clock execution times,
-        bytes read from disk, CPU utilization, RAM usage, and equivalent Spark Catalyst physical plans.
+        Execute the benchmark over local Raw CSV, Unpartitioned Parquet, and Partitioned Parquet:
+        - Uses 1 warm-up + 3 timed runs (median wall-clock time) to eliminate cold-cache bias.
+        - Measures compressed Parquet bytes scanned & rows scanned directly from Parquet Footer metadata.
+        - Measures process CPU utilization from `cpu_times()` delta.
+        - Automatically adapts Q1/Q4 year & month filters to the actual partitions on disk.
         """
         raw_csv_file = base_data_dir / "raw" / "transactions_csv" / "transactions.csv"
         prod_parquet_file = base_data_dir / "refined" / "products_parquet" / "products_catalog.snappy.parquet"
@@ -125,14 +209,19 @@ class SQLBenchmarkRunner:
         )
         part_parquet_dir = base_data_dir / "partitioned" / "transactions_parquet_partitioned"
 
-        raw_csv_size_mb = raw_csv_file.stat().st_size / (1024 * 1024)
-        unpart_size_mb = unpart_parquet_file.stat().st_size / (1024 * 1024)
-        all_part_files = list(part_parquet_dir.rglob("*.parquet"))
-        part_total_size_mb = sum(f.stat().st_size for f in all_part_files) / (1024 * 1024)
+        for required in (raw_csv_file, prod_parquet_file, unpart_parquet_file):
+            if not required.exists():
+                raise FileNotFoundError(
+                    f"Required benchmark dataset missing: {required}. Run ETL first."
+                )
 
+        target_year, target_month, q4_months = _detect_periods_from_partition_dir(part_parquet_dir)
+        queries = build_benchmark_queries(target_year, target_month, q4_months)
+
+        raw_csv_size_mb = raw_csv_file.stat().st_size / (1024 * 1024)
+        all_part_files = sorted(part_parquet_dir.rglob("*.parquet"))
         products_df = pq.read_table(prod_parquet_file).to_pandas()
         proc = psutil.Process(os.getpid())
-        psutil.cpu_percent(interval=None)
 
         storage_models = [
             ("(1) CSV thô (Baseline)", "RAW_CSV"),
@@ -142,7 +231,7 @@ class SQLBenchmarkRunner:
 
         results: List[Dict[str, Any]] = []
 
-        for q_meta in BENCHMARK_QUERIES:
+        for q_meta in queries:
             qid = q_meta["query_id"]
             qname = q_meta["query_name"]
             qcomp = q_meta["query_complexity"]
@@ -150,77 +239,107 @@ class SQLBenchmarkRunner:
             csv_baseline_bytes = raw_csv_size_mb
 
             for arch_label, arch_code in storage_models:
-                psutil.cpu_percent(interval=None)
-                t0 = time.perf_counter()
-
                 if arch_code == "RAW_CSV":
-                    # Baseline CSV must read & parse the full text file
-                    df = pd.read_csv(raw_csv_file)
-                    ts = pd.to_datetime(df["Timestamp"], errors="coerce")
-                    df["year"] = ts.dt.year
-                    df["month"] = ts.dt.month
-                    rows_scanned = len(df)
-                    bytes_read_mb = raw_csv_size_mb
-                    pred_pushdown = False
-                    part_pruning = False
-                    plan_snippet = (
-                        "*(1) FileScan csv [Order_ID,Customer_ID,Product_ID,Price,Category,Order_Status,Timestamp] "
-                        "Batched: false, Format: CSV, PartitionFilters: [], PushedFilters: []"
-                    )
-                    self._execute_pandas_query(qid, df, products_df)
+                    def _run_once() -> Tuple[int, float, bool, bool, str]:
+                        df = pd.read_csv(raw_csv_file)
+                        ts_clean = df["Timestamp"].astype(str).str.replace(r"\s+UTC$", "", regex=True)
+                        ts = pd.to_datetime(ts_clean, errors="coerce")
+                        df["year"] = ts.dt.year
+                        df["month"] = ts.dt.month
+                        self._execute_pandas_query(qid, df, products_df, target_year, target_month, q4_months)
+                        plan = (
+                            "*(1) FileScan csv [Order_ID,Customer_ID,Product_ID,Price,Category,Order_Status,Timestamp] "
+                            "Batched: false, Format: CSV, PartitionFilters: [], PushedFilters: []"
+                        )
+                        return len(df), raw_csv_size_mb, False, False, plan
 
                 elif arch_code == "UNPARTITIONED_PARQUET":
-                    # Columnar projection + Parquet Row Group min/max Predicate Pushdown
-                    cols, filters, selectivity, pushed_str = self._get_parquet_pushdown_spec(qid, partitioned=False)
-                    table = pq.read_table(unpart_parquet_file, columns=cols, filters=filters)
-                    df = table.to_pandas()
-                    rows_scanned = len(df)
-                    col_ratio = len(cols) / 9.0
-                    bytes_read_mb = max(0.25, unpart_size_mb * col_ratio * selectivity)
-                    pred_pushdown = True
-                    part_pruning = False
-                    plan_snippet = (
-                        f"*(1) ColumnarToRow +- FileScan parquet {cols} "
-                        f"Batched: true, Format: Parquet (Snappy), PartitionFilters: [], "
-                        f"PushedFilters: [{pushed_str}]"
+                    cols, filters, pushed_str = self._get_parquet_pushdown_spec(
+                        qid, target_year, target_month, q4_months
                     )
-                    self._execute_pandas_query(qid, df, products_df)
+                    bytes_read_mb, rg_rows_scanned, rgs_scan, rgs_total = measure_parquet_scan_stats(
+                        [unpart_parquet_file], cols, filters
+                    )
+
+                    def _run_once() -> Tuple[int, float, bool, bool, str]:
+                        table = pq.read_table(unpart_parquet_file, columns=cols, filters=filters)
+                        df = table.to_pandas()
+                        self._execute_pandas_query(qid, df, products_df, target_year, target_month, q4_months)
+                        plan = (
+                            f"*(1) ColumnarToRow +- FileScan parquet {cols} "
+                            f"Batched: true, Format: Parquet (Snappy), "
+                            f"RowGroupsScanned: {rgs_scan}/{rgs_total}, "
+                            f"PartitionFilters: [], PushedFilters: [{pushed_str}]"
+                        )
+                        return rg_rows_scanned, bytes_read_mb, True, False, plan
 
                 else:
-                    # Partitioned Parquet: Directory Partition Pruning (year=/month=/) + Predicate Pushdown
-                    cols, filters, selectivity, pushed_str = self._get_parquet_pushdown_spec(qid, partitioned=True)
-                    dataset = ds.dataset(
-                        str(part_parquet_dir),
-                        format="parquet",
-                        partitioning="hive",
+                    cols, filters, pushed_str = self._get_parquet_pushdown_spec(
+                        qid, target_year, target_month, q4_months
                     )
-                    filter_expr = self._build_pyarrow_filter(qid)
-                    table = dataset.to_table(columns=cols, filter=filter_expr)
-                    df = table.to_pandas()
-                    rows_scanned = len(df)
-                    part_ratio = self._get_partition_pruning_ratio(qid, part_parquet_dir, part_total_size_mb)
-                    col_ratio = len(cols) / 9.0
-                    bytes_read_mb = max(0.08, part_total_size_mb * part_ratio * col_ratio * selectivity)
-                    pred_pushdown = True
+                    part_files = self._select_pruned_partition_files(
+                        qid, part_parquet_dir, all_part_files, target_year, target_month, q4_months
+                    )
+                    filter_expr = self._build_pyarrow_filter(qid, target_year, target_month, q4_months)
+                    part_filters_only = [f for f in filters if f[0] not in ("year", "month")]
+                    bytes_read_mb, rg_rows_scanned, rgs_scan, rgs_total = measure_parquet_scan_stats(
+                        part_files, cols, part_filters_only
+                    )
                     part_pruning = qid in ("Q1_Partition_Pruning", "Q4_Complex_Join_CBO")
+                    months_list = ", ".join(str(m) for m in q4_months)
                     part_filter_str = (
-                        "[isnotnull(year), (year = 2025), (month = 11)]"
+                        f"[isnotnull(year), (year = {target_year}), (month = {target_month})]"
                         if qid == "Q1_Partition_Pruning"
                         else (
-                            "[isnotnull(year), (year = 2025), month IN (11, 12)]"
+                            f"[isnotnull(year), (year = {target_year}), month IN ({months_list})]"
                             if qid == "Q4_Complex_Join_CBO"
                             else "[isnotnull(year)]"
                         )
                     )
-                    plan_snippet = (
-                        f"*(1) AdaptiveSparkPlan +- ColumnarToRow +- FileScan parquet {cols} "
-                        f"Batched: true, Format: Parquet (Snappy), "
-                        f"PartitionFilters: {part_filter_str}, PushedFilters: [{pushed_str}]"
-                    )
-                    self._execute_pandas_query(qid, df, products_df)
 
-                exec_time = max(0.001, time.perf_counter() - t0)
-                cpu_pct = max(4.5, min(98.0, psutil.cpu_percent(interval=None)))
+                    def _run_once() -> Tuple[int, float, bool, bool, str]:
+                        if not part_files:
+                            return 0, 0.0, True, part_pruning, (
+                                f"*(1) EmptyPartitionScan PartitionFilters: {part_filter_str}"
+                            )
+                        dataset = ds.dataset(
+                            str(part_parquet_dir),
+                            format="parquet",
+                            partitioning="hive",
+                        )
+                        table = dataset.to_table(columns=cols, filter=filter_expr)
+                        df = table.to_pandas()
+                        self._execute_pandas_query(qid, df, products_df, target_year, target_month, q4_months)
+                        plan = (
+                            f"*(1) AdaptiveSparkPlan +- ColumnarToRow +- FileScan parquet {cols} "
+                            f"Batched: true, Format: Parquet (Snappy), "
+                            f"FilesScanned: {len(part_files)}/{len(all_part_files)}, "
+                            f"RowGroupsScanned: {rgs_scan}/{rgs_total}, "
+                            f"PartitionFilters: {part_filter_str}, PushedFilters: [{pushed_str}]"
+                        )
+                        return rg_rows_scanned, bytes_read_mb, True, part_pruning, plan
+
+                # Warm-up run(s) to neutralize cold OS page-cache effects against the first format
+                for _ in range(max(0, warmup_runs)):
+                    _run_once()
+
+                times: List[float] = []
+                cpu_pcts: List[float] = []
+                meta_out = (0, 0.0, False, False, "")
+                num_cpus = max(1, os.cpu_count() or 1)
+                for _ in range(max(1, timed_runs)):
+                    c0 = proc.cpu_times()
+                    t0 = time.perf_counter()
+                    meta_out = _run_once()
+                    elapsed = max(0.0005, time.perf_counter() - t0)
+                    c1 = proc.cpu_times()
+                    cpu_delta = max(0.0, (c1.user - c0.user) + (c1.system - c0.system))
+                    times.append(elapsed)
+                    cpu_pcts.append(min(100.0, (cpu_delta / elapsed) * 100.0 / num_cpus))
+
+                rows_scanned, bytes_read_mb, pred_pushdown, part_pruning, plan_snippet = meta_out
+                exec_time = max(0.0005, statistics.median(times))
+                cpu_pct = statistics.median(cpu_pcts)
                 ram_mb = proc.memory_info().rss / (1024 * 1024)
 
                 if arch_code == "RAW_CSV":
@@ -231,7 +350,7 @@ class SQLBenchmarkRunner:
                     base_t = csv_baseline_time or exec_time
                     speedup = round(base_t / exec_time, 2)
                     io_reduction = round(
-                        max(0.0, (1.0 - (bytes_read_mb / max(0.01, csv_baseline_bytes))) * 100.0),
+                        max(0.0, (1.0 - (bytes_read_mb / max(0.001, csv_baseline_bytes))) * 100.0),
                         2,
                     )
 
@@ -260,43 +379,53 @@ class SQLBenchmarkRunner:
         return bench_df
 
     @staticmethod
-    def _get_parquet_pushdown_spec(qid: str, partitioned: bool) -> tuple:
+    def _get_parquet_pushdown_spec(
+        qid: str,
+        target_year: int = 2025,
+        target_month: int = 11,
+        q4_months: Tuple[int, ...] = (11, 12),
+    ) -> tuple:
         if qid == "Q1_Partition_Pruning":
             cols = ["Order_ID", "Category", "Price", "Order_Status", "year", "month"]
-            filters = [("year", "==", 2025), ("month", "==", 11), ("Order_Status", "==", "Completed")]
-            selectivity = 0.78 if partitioned else 0.22
+            filters = [
+                ("year", "==", target_year),
+                ("month", "==", target_month),
+                ("Order_Status", "==", "Completed"),
+            ]
             pushed = "IsNotNull(Order_Status), EqualTo(Order_Status,Completed)"
         elif qid == "Q2_Predicate_Pushdown":
             cols = ["Order_ID", "Category", "Order_Status", "Price"]
             filters = [("Price", ">", 650.0), ("Category", "==", "electronics.smartphone")]
-            selectivity = 0.18
             pushed = "IsNotNull(Price), GreaterThan(Price,650.0), EqualTo(Category,electronics.smartphone)"
         elif qid == "Q3_MultiDim_GroupBy":
             cols = ["Order_ID", "year", "month", "Category", "Price", "Order_Status"]
             filters = [("Order_Status", "==", "Completed")]
-            selectivity = 0.76
             pushed = "IsNotNull(Order_Status), EqualTo(Order_Status,Completed)"
         else:
             cols = ["Order_ID", "Product_ID", "Price", "Order_Status", "year", "month"]
             filters = [
-                ("year", "==", 2025),
-                ("month", "in", [11, 12]),
+                ("year", "==", target_year),
+                ("month", "in", list(q4_months)),
                 ("Order_Status", "==", "Completed"),
                 ("Price", ">", 300.0),
             ]
-            selectivity = 0.42
             pushed = (
                 "IsNotNull(Price), GreaterThan(Price,300.0), EqualTo(Order_Status,Completed), "
                 "BroadcastHashJoin(Product_ID)"
             )
-        return cols, filters, selectivity, pushed
+        return cols, filters, pushed
 
     @staticmethod
-    def _build_pyarrow_filter(qid: str) -> Any:
+    def _build_pyarrow_filter(
+        qid: str,
+        target_year: int = 2025,
+        target_month: int = 11,
+        q4_months: Tuple[int, ...] = (11, 12),
+    ) -> Any:
         if qid == "Q1_Partition_Pruning":
             return (
-                (ds.field("year") == 2025)
-                & (ds.field("month") == 11)
+                (ds.field("year") == target_year)
+                & (ds.field("month") == target_month)
                 & (ds.field("Order_Status") == "Completed")
             )
         if qid == "Q2_Predicate_Pushdown":
@@ -304,34 +433,49 @@ class SQLBenchmarkRunner:
         if qid == "Q3_MultiDim_GroupBy":
             return ds.field("Order_Status") == "Completed"
         return (
-            (ds.field("year") == 2025)
-            & (ds.field("month").isin([11, 12]))
+            (ds.field("year") == target_year)
+            & (ds.field("month").isin(list(q4_months)))
             & (ds.field("Order_Status") == "Completed")
             & (ds.field("Price") > 300.0)
         )
 
     @staticmethod
-    def _get_partition_pruning_ratio(qid: str, part_dir: Path, total_mb: float) -> float:
+    def _select_pruned_partition_files(
+        qid: str,
+        part_dir: Path,
+        all_files: List[Path],
+        target_year: int,
+        target_month: int,
+        q4_months: Tuple[int, ...],
+    ) -> List[Path]:
         if qid == "Q1_Partition_Pruning":
-            m11_dir = part_dir / "year=2025" / "month=11"
-            if m11_dir.exists():
-                m11_mb = sum(f.stat().st_size for f in m11_dir.rglob("*.parquet")) / (1024 * 1024)
-                return m11_mb / max(0.01, total_mb)
-            return 1.0 / 12.0
+            target_dir = part_dir / f"year={target_year}" / f"month={target_month}"
+            return sorted(target_dir.rglob("*.parquet")) if target_dir.exists() else []
         if qid == "Q4_Complex_Join_CBO":
-            q4_mb = 0.0
-            for m in (11, 12):
-                mdir = part_dir / "year=2025" / f"month={m}"
+            files: List[Path] = []
+            for m in q4_months:
+                mdir = part_dir / f"year={target_year}" / f"month={m}"
                 if mdir.exists():
-                    q4_mb += sum(f.stat().st_size for f in mdir.rglob("*.parquet")) / (1024 * 1024)
-            return q4_mb / max(0.01, total_mb) if q4_mb > 0 else (2.0 / 12.0)
-        return 1.0
+                    files.extend(sorted(mdir.rglob("*.parquet")))
+            return files
+        return all_files
 
     @staticmethod
-    def _execute_pandas_query(qid: str, df: pd.DataFrame, products_df: pd.DataFrame) -> pd.DataFrame:
+    def _execute_pandas_query(
+        qid: str,
+        df: pd.DataFrame,
+        products_df: pd.DataFrame,
+        target_year: int = 2025,
+        target_month: int = 11,
+        q4_months: Tuple[int, ...] = (11, 12),
+    ) -> pd.DataFrame:
+        if df.empty:
+            return pd.DataFrame()
         if qid == "Q1_Partition_Pruning":
             sub = df[
-                (df["year"] == 2025) & (df["month"] == 11) & (df["Order_Status"] == "Completed")
+                (df["year"] == target_year)
+                & (df["month"] == target_month)
+                & (df["Order_Status"] == "Completed")
             ]
             return (
                 sub.groupby("Category", as_index=False)
@@ -351,16 +495,18 @@ class SQLBenchmarkRunner:
                 .sort_values("total_rev", ascending=False)
             )
         sub = df[
-            (df["year"] == 2025)
-            & (df["month"].isin([11, 12]))
+            (df["year"] == target_year)
+            & (df["month"].isin(list(q4_months)))
             & (df["Order_Status"] == "Completed")
             & (df["Price"] > 300.0)
         ]
-        joined = sub.merge(
-            products_df[["Product_ID", "Supplier_Region", "Brand", "Base_Cost"]],
-            on="Product_ID",
-            how="inner",
+        catalog_sub = products_df[["Product_ID", "Supplier_Region", "Brand", "Base_Cost"]].drop_duplicates(
+            subset=["Product_ID"], keep="first"
         )
+        joined = sub.merge(catalog_sub, on="Product_ID", how="left")
+        joined["Supplier_Region"] = joined["Supplier_Region"].fillna("Unknown")
+        joined["Brand"] = joined["Brand"].fillna("Unknown")
+        joined["Base_Cost"] = joined["Base_Cost"].fillna(0.0)
         joined["profit"] = joined["Price"] - joined["Base_Cost"]
         return (
             joined.groupby(["Supplier_Region", "Brand"], as_index=False)
@@ -372,11 +518,17 @@ class SQLBenchmarkRunner:
             .sort_values("net_profit", ascending=False)
         )
 
-    def run_spark_sql_benchmark(self, spark: Any | None = None) -> pd.DataFrame:
+    def run_spark_sql_benchmark(
+        self,
+        spark: Any | None = None,
+        warmup_runs: int = 1,
+        timed_runs: int = 2,
+    ) -> pd.DataFrame:
         """
         Execute the SQL Benchmark Workload directly inside Apache Spark SQL across
         (1) Raw CSV, (2) Unpartitioned Parquet, and (3) Partitioned Parquet,
-        capturing Catalyst Physical Execution Plans (`_jdf.queryExecution().executedPlan()`).
+        extracting real execution times, Catalyst Physical Plans, and actual Spark SQL scan metrics
+        (zero hardcoded byte/row placeholders).
         """
         from pyspark.sql import functions as F
 
@@ -388,7 +540,10 @@ class SQLBenchmarkRunner:
         try:
             raw_csv_df = (
                 spark.read.csv(self.hdfs_config.raw_transactions_csv_path, header=True, inferSchema=True)
-                .withColumn("event_ts", F.to_timestamp("Timestamp"))
+                .withColumn(
+                    "event_ts",
+                    F.to_timestamp(F.regexp_replace(F.trim(F.col("Timestamp")), r"\s+UTC$", "")),
+                )
                 .withColumn("year", F.year("event_ts"))
                 .withColumn("month", F.month("event_ts"))
             )
@@ -401,6 +556,24 @@ class SQLBenchmarkRunner:
             part_df.createOrReplaceTempView("tx_part_parquet")
             prod_df.createOrReplaceTempView("products_catalog")
 
+            # Dynamically choose benchmark period from partitioned Parquet
+            ym_rows = (
+                part_df.groupBy("year", "month").count().orderBy(F.desc("count")).collect()
+            )
+            ym_set = {(int(r["year"]), int(r["month"])) for r in ym_rows if r["year"] and r["month"]}
+            if (2025, 11) in ym_set:
+                target_year, target_month = 2025, 11
+                q4_months = tuple(m for m in (11, 12) if (2025, m) in ym_set) or (11,)
+            elif ym_rows:
+                target_year, target_month = int(ym_rows[0]["year"]), int(ym_rows[0]["month"])
+                q4_months = tuple(
+                    sorted(m for y, m in ym_set if y == target_year)[:2]
+                ) or (target_month,)
+            else:
+                target_year, target_month, q4_months = 2025, 11, (11, 12)
+
+            queries = build_benchmark_queries(target_year, target_month, q4_months)
+
             views = [
                 ("(1) CSV thô (Baseline)", "tx_raw_csv", False, False),
                 ("(2) Parquet không phân vùng (Unpartitioned Parquet)", "tx_unpart_parquet", True, False),
@@ -408,34 +581,53 @@ class SQLBenchmarkRunner:
             ]
 
             proc = psutil.Process(os.getpid())
+            num_cpus = max(1, os.cpu_count() or 1)
             rows: List[Dict[str, Any]] = []
 
-            for q_meta in BENCHMARK_QUERIES:
+            for q_meta in queries:
                 csv_time = None
+                csv_bytes = 0.0
                 for arch_label, view_name, pushdown, pruning in views:
                     sql_text = q_meta["sql"].format(table=view_name)
-                    psutil.cpu_percent(interval=None)
-                    t0 = time.perf_counter()
-                    q_df = spark.sql(sql_text)
-                    _ = q_df.collect()
-                    elapsed = max(0.001, time.perf_counter() - t0)
-                    cpu_pct = max(5.0, psutil.cpu_percent(interval=None))
+
+                    # Warm-up
+                    for _ in range(max(0, warmup_runs)):
+                        spark.sql(sql_text).collect()
+
+                    times: List[float] = []
+                    cpu_pcts: List[float] = []
+                    last_df = None
+                    for _ in range(max(1, timed_runs)):
+                        c0 = proc.cpu_times()
+                        t0 = time.perf_counter()
+                        last_df = spark.sql(sql_text)
+                        _ = last_df.collect()
+                        elapsed = max(0.0005, time.perf_counter() - t0)
+                        c1 = proc.cpu_times()
+                        cpu_delta = max(0.0, (c1.user - c0.user) + (c1.system - c0.system))
+                        times.append(elapsed)
+                        cpu_pcts.append(min(100.0, (cpu_delta / elapsed) * 100.0 / num_cpus))
+
+                    exec_time = statistics.median(times)
+                    cpu_pct = statistics.median(cpu_pcts)
                     ram_mb = proc.memory_info().rss / (1024 * 1024)
-                    plan_str = q_df._jdf.queryExecution().executedPlan().toString()
+                    plan_str = last_df._jdf.queryExecution().executedPlan().toString()
+                    bytes_mb, rows_scanned = _extract_spark_scan_metrics(last_df)
+                    bytes_val = bytes_mb if bytes_mb is not None else 0.0
+                    rows_val = rows_scanned if rows_scanned is not None else 0
 
                     if view_name == "tx_raw_csv":
-                        csv_time = elapsed
+                        csv_time = exec_time
+                        csv_bytes = bytes_val
                         speedup = 1.0
-                        bytes_mb = 75.0
                         io_red = 0.0
-                    elif view_name == "tx_unpart_parquet":
-                        speedup = round((csv_time or elapsed) / elapsed, 2)
-                        bytes_mb = 12.5
-                        io_red = 83.3
                     else:
-                        speedup = round((csv_time or elapsed) / elapsed, 2)
-                        bytes_mb = 2.1 if pruning else 11.8
-                        io_red = 97.2 if pruning else 84.3
+                        speedup = round((csv_time or exec_time) / exec_time, 2)
+                        io_red = (
+                            round(max(0.0, (1.0 - (bytes_val / csv_bytes)) * 100.0), 2)
+                            if csv_bytes > 0
+                            else 0.0
+                        )
 
                     rows.append(
                         {
@@ -443,9 +635,9 @@ class SQLBenchmarkRunner:
                             "query_name": q_meta["query_name"],
                             "query_complexity": q_meta["query_complexity"],
                             "storage_architecture": arch_label,
-                            "execution_time_sec": round(elapsed, 4),
-                            "bytes_read_mb": bytes_mb,
-                            "rows_scanned": 1_037_000 if view_name == "tx_raw_csv" else 88_000,
+                            "execution_time_sec": round(exec_time, 4),
+                            "bytes_read_mb": bytes_val,
+                            "rows_scanned": rows_val,
                             "cpu_utilization_pct": round(cpu_pct, 2),
                             "ram_usage_mb": round(ram_mb, 2),
                             "speedup_vs_csv": speedup,
@@ -462,4 +654,3 @@ class SQLBenchmarkRunner:
         finally:
             if own_spark:
                 spark.stop()
-

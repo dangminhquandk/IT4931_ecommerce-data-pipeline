@@ -51,7 +51,7 @@ def run_pipeline(num_transactions: int = 1_050_000, num_stream_events: int = 360
         force_regenerate=force,
     )
     event_gen = ClickstreamEventGenerator(seed=42)
-    click_events = event_gen.generate_batch(count=num_stream_events, step_ms=100)
+    click_events = event_gen.generate_batch(count=num_stream_events, step_ms=100, inject_edge_cases=True)
     click_json_path = event_gen.save_jsonl_to_raw_layer(click_events)
 
     # 2. Core 1: 3-Layer HDFS/Parquet Storage Transformation & Row Group Experiment
@@ -85,14 +85,31 @@ def run_pipeline(num_transactions: int = 1_050_000, num_stream_events: int = 360
     stream_proc = ClickstreamStreamProcessor(db_client=db_client)
     stream_proc.process_clickstream_events_windowed(click_events)
 
+    # Persist unified quarantine samples from Batch ETL + Speed Streaming
+    import pandas as _pd
+
+    quarantine_frames = [
+        df for df in (storage_mgr.last_quarantine_df, stream_proc.last_quarantine_df) if not df.empty
+    ]
+    combined_quarantine = (
+        _pd.concat(quarantine_frames, ignore_index=True)
+        if quarantine_frames
+        else _pd.DataFrame(columns=["source_layer", "rejection_reason", "record_key", "raw_payload"])
+    )
+    db_client.write_dataframe(combined_quarantine, "quarantine_records", if_exists="replace")
+    logging.info("Persisted %d quarantine sample records to Serving Layer.", len(combined_quarantine))
+
     # 5. Section IV: SQL Benchmark Workload (Raw CSV vs Unpartitioned Parquet vs Partitioned Parquet)
     logging.info("[Step 5/5] Executing SQL Benchmark Workload across 3 Storage Architectures...")
     benchmark_runner = SQLBenchmarkRunner(db_client=db_client)
     bench_df = benchmark_runner.run_pyarrow_real_benchmark(base_data_dir=LOCAL_DATA_DIR)
 
     elapsed = time.perf_counter() - t_start
+    unified_df = db_client.read_table("v_lambda_unified_sales")
     logging.info("==========================================================================")
     logging.info("PIPELINE COMPLETED SUCCESSFULLY in %.2f seconds!", elapsed)
+    logging.info("Streaming Edge-Case Stats: %s", stream_proc.last_stream_stats)
+    logging.info("Lambda Unified View:\n%s", unified_df.to_string(index=False))
     logging.info("Storage Comparison Summary:\n%s", storage_comp_df[["storage_layer", "total_size_mb", "compression_ratio"]].to_string(index=False))
     logging.info(
         "SQL Benchmark Summary:\n%s",
