@@ -15,6 +15,8 @@ Reference:
 from __future__ import annotations
 
 import logging
+import math
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,12 +32,33 @@ from src.config import (
     StreamingConfig,
 )
 from src.serving.db_client import ServingDatabaseClient
-from src.storage.hdfs_storage_manager import build_spark_session
 
 logger = logging.getLogger(__name__)
 
 VALID_EVENT_TYPES = ("view", "cart", "remove_from_cart", "purchase")
 MAX_QUARANTINE_SAMPLES = 200
+
+
+def _parse_duration_to_seconds(duration_str: str, default: int = 600) -> int:
+    """Parse Spark interval strings such as '10 minutes', '30 seconds', '1 hour' into seconds."""
+    text = str(duration_str or "").strip().lower()
+    if not text:
+        return default
+    try:
+        td = pd.Timedelta(text)
+        secs = int(td.total_seconds())
+        return secs if secs > 0 else default
+    except Exception:
+        match = re.match(r"^\s*(\d+)\s*(s|sec|second|seconds|m|min|minute|minutes|h|hr|hour|hours)\s*$", text)
+        if not match:
+            return default
+        val = int(match.group(1))
+        unit = match.group(2)
+        if unit.startswith("h"):
+            return val * 3600
+        if unit.startswith("m"):
+            return val * 60
+        return val
 
 
 class ClickstreamStreamProcessor:
@@ -76,6 +99,8 @@ class ClickstreamStreamProcessor:
         )
 
         if spark is None:
+            from src.storage.hdfs_storage_manager import build_spark_session
+
             spark = build_spark_session("IT4931-Speed-Layer-Streaming", self.hdfs_config)
 
         event_schema = StructType(
@@ -127,6 +152,7 @@ class ClickstreamStreamProcessor:
             & (F.trim(F.col("data.user_id")) != "")
             & F.col("data.session_id").isNotNull()
             & (F.trim(F.col("data.session_id")) != "")
+            & F.col("data.event_type").isNotNull()
             & F.col("data.event_type").isin(list(VALID_EVENT_TYPES))
             & F.col("data.price").isNotNull()
             & (~F.isnan(F.col("data.price")))
@@ -139,30 +165,40 @@ class ClickstreamStreamProcessor:
             )
         )
 
-        # Dead-Letter / Quarantine stream for malformed JSON, poison pills, or extreme clock skew
-        invalid_stream = decoded_stream.filter(~valid_cond).select(
+        # Dead-Letter / Quarantine stream for malformed JSON, poison pills, or extreme clock skew.
+        # Wrap valid_cond in F.coalesce(..., False) to avoid SQL 3-valued NULL silently dropping rows.
+        invalid_stream = decoded_stream.filter(~F.coalesce(valid_cond, F.lit(False))).select(
             F.lit("speed_streaming").alias("source_layer"),
             F.when(F.col("data").isNull() | F.col("event_timestamp").isNull(), F.lit("malformed_json_or_timestamp"))
-            .when(~F.col("data.event_type").isin(list(VALID_EVENT_TYPES)), F.lit("invalid_event_type"))
-            .when(F.col("data.price").isNull() | (F.col("data.price") < 0.0), F.lit("invalid_price"))
+            .when(
+                F.col("data.event_type").isNull() | (~F.col("data.event_type").isin(list(VALID_EVENT_TYPES))),
+                F.lit("invalid_event_type"),
+            )
+            .when(
+                F.col("data.price").isNull() | F.isnan(F.col("data.price")) | (F.col("data.price") < 0.0),
+                F.lit("invalid_price"),
+            )
             .otherwise(F.lit("missing_key_or_future_skew"))
             .alias("rejection_reason"),
-            F.col("kafka_key").alias("record_key"),
-            F.col("json_payload").alias("raw_payload"),
+            F.substring(F.col("kafka_key"), 1, 128).alias("record_key"),
+            F.substring(F.col("json_payload"), 1, 1000).alias("raw_payload"),
         )
 
-        parsed_stream = (
+        # Do NOT chain stateful dropDuplicates before groupBy(window) in Update mode
+        # (Spark 3.5 UnsupportedOperationChecker rejects chained stateful ops in Update mode).
+        valid_stream = (
             decoded_stream.filter(valid_cond)
             .select("data.*", "event_timestamp")
             .withColumn("year", F.year("event_timestamp"))
             .withColumn("month", F.month("event_timestamp"))
             .withWatermark("event_timestamp", self.streaming_config.watermark_delay)
-            .dropDuplicates(["event_id"])
         )
+
+        watermark_seconds = _parse_duration_to_seconds(self.streaming_config.watermark_delay, default=600)
 
         # Apply Sliding Window (1 minute duration, 10 seconds slide) with Watermark state eviction
         windowed_metrics = (
-            parsed_stream.groupBy(
+            valid_stream.groupBy(
                 F.window(
                     F.col("event_timestamp"),
                     self.streaming_config.window_duration,
@@ -185,7 +221,7 @@ class ClickstreamStreamProcessor:
                 ).alias("gross_sales"),
                 F.sum(
                     F.when(
-                        F.col("is_late") & (F.col("delay_seconds") <= 600),
+                        F.col("is_late") & (F.col("delay_seconds") <= F.lit(watermark_seconds)),
                         1,
                     ).otherwise(0)
                 ).alias("late_events_accepted"),
@@ -212,6 +248,34 @@ class ClickstreamStreamProcessor:
             )
         )
 
+        category_metrics = (
+            valid_stream.filter(F.col("category").isNotNull() & (F.trim(F.col("category")) != ""))
+            .groupBy(
+                F.window(
+                    F.col("event_timestamp"),
+                    self.streaming_config.window_duration,
+                    self.streaming_config.slide_duration,
+                ),
+                F.col("category"),
+                F.col("event_type"),
+            )
+            .agg(
+                F.count("event_id").alias("event_count"),
+                F.round(F.sum("price"), 2).alias("total_value"),
+            )
+            .select(
+                F.col("window.start").alias("window_start"),
+                F.col("window.end").alias("window_end"),
+                "category",
+                "event_type",
+                "event_count",
+                "total_value",
+            )
+        )
+
+        # Bounded watermark deduplication on the append-mode HDFS archive sink (Spark 3.5+)
+        dedup_hdfs_stream = valid_stream.dropDuplicatesWithinWatermark(["event_id"])
+
         def write_window_microbatch(batch_df: Any, batch_id: int) -> None:
             pdf = batch_df.toPandas()
             if not pdf.empty:
@@ -222,13 +286,23 @@ class ClickstreamStreamProcessor:
                 )
                 logger.info("Micro-batch %d: upserted %d sliding windows to Serving Layer.", batch_id, len(pdf))
 
+        def write_category_microbatch(batch_df: Any, batch_id: int) -> None:
+            pdf = batch_df.toPandas()
+            if not pdf.empty:
+                self.db_client.upsert_dataframe(
+                    pdf,
+                    "streaming_category_metrics",
+                    conflict_columns=["window_start", "window_end", "category", "event_type"],
+                )
+                logger.info("Micro-batch %d: upserted %d category window rows to Serving Layer.", batch_id, len(pdf))
+
         def write_quarantine_microbatch(batch_df: Any, batch_id: int) -> None:
             pdf = batch_df.toPandas()
             if not pdf.empty:
                 self.db_client.write_dataframe(pdf.head(MAX_QUARANTINE_SAMPLES), "quarantine_records", if_exists="append")
                 logger.warning("Micro-batch %d: quarantined %d invalid streaming events.", batch_id, len(pdf))
 
-        # 1. Sink to PostgreSQL Serving Layer (with dedicated checkpoint & idempotent upsert)
+        # 1. Sink to PostgreSQL Serving Layer (window metrics, dedicated checkpoint & idempotent upsert)
         serving_query = (
             windowed_metrics.writeStream.outputMode("update")
             .option("checkpointLocation", f"{self.hdfs_config.streaming_checkpoint_path}_serving")
@@ -237,9 +311,18 @@ class ClickstreamStreamProcessor:
             .start()
         )
 
-        # 2. Sink to HDFS Partitioned Layer (year=/month=/event_type=/) with dedicated checkpoint
+        # 2. Sink to PostgreSQL Serving Layer (category metrics, dedicated checkpoint & idempotent upsert)
+        category_query = (
+            category_metrics.writeStream.outputMode("update")
+            .option("checkpointLocation", f"{self.hdfs_config.streaming_checkpoint_path}_category")
+            .foreachBatch(write_category_microbatch)
+            .trigger(processingTime=self.streaming_config.trigger_interval)
+            .start()
+        )
+
+        # 3. Sink to HDFS Partitioned Layer (year=/month=/event_type=/) with bounded watermark dedup
         hdfs_query = (
-            parsed_stream.writeStream.format("parquet")
+            dedup_hdfs_stream.writeStream.format("parquet")
             .outputMode("append")
             .option("path", self.hdfs_config.partitioned_clickstream_path)
             .option("checkpointLocation", f"{self.hdfs_config.streaming_checkpoint_path}_hdfs")
@@ -249,7 +332,7 @@ class ClickstreamStreamProcessor:
             .start()
         )
 
-        # 3. Dead-Letter / Quarantine Sink for poison-pill & malformed payloads
+        # 4. Dead-Letter / Quarantine Sink for poison-pill & malformed payloads
         quarantine_query = (
             invalid_stream.writeStream.outputMode("append")
             .option("checkpointLocation", f"{self.hdfs_config.streaming_checkpoint_path}_quarantine")
@@ -258,7 +341,7 @@ class ClickstreamStreamProcessor:
             .start()
         )
 
-        queries = [serving_query, hdfs_query, quarantine_query]
+        queries = [serving_query, category_query, hdfs_query, quarantine_query]
         # Monitor ALL active queries so a failure in HDFS or DLQ sink is never silently masked
         spark.streams.awaitAnyTermination()
         for q in queries:
@@ -434,26 +517,60 @@ class ClickstreamStreamProcessor:
 
         self.last_quarantine_df = pd.DataFrame(quarantine_rows[:MAX_QUARANTINE_SAMPLES], columns=q_cols)
 
-        # Compute window bounds across ALL surviving watermark-evaluated timestamps
-        all_ts = dedup_df["event_ts"]
-        min_ts = all_ts.min().floor(f"{slide_seconds}s")
-        max_ts = all_ts.max().ceil(f"{slide_seconds}s")
+        # Event-driven occupied window start generation (O(N * overlap)):
+        # Eliminates unbounded dense pd.date_range OOM/hang on epoch-old late events (e.g. 1970-01-01).
+        slide_delta = timedelta(seconds=slide_seconds)
+        window_delta = timedelta(seconds=window_seconds)
+        n_overlap = max(1, math.ceil(window_seconds / slide_seconds))
 
-        window_starts = pd.date_range(
-            start=min_ts - timedelta(seconds=window_seconds - slide_seconds),
-            end=max_ts,
-            freq=f"{slide_seconds}s",
-        )
+        base_starts = dedup_df["event_ts"].dt.floor(f"{slide_seconds}s")
+        occupied_set = set()
+        for k in range(n_overlap):
+            offset = k * slide_delta
+            candidate_starts = base_starts - offset
+            # Exact inclusion condition: w_start <= ts < w_start + window_delta
+            valid_candidates = candidate_starts[(candidate_starts + window_delta) > dedup_df["event_ts"]]
+            occupied_set.update(valid_candidates.tolist())
+
+        window_starts = sorted(occupied_set)
+
+        # Exclude incomplete trailing tail windows (w_end > max_accepted_ts) when a contiguous
+        # complete window exists right before stream end, so the latest window in Serving &
+        # v_lambda_unified_sales reflects a real full 60s window instead of a partial tail.
+        if not accepted_df.empty and window_starts:
+            max_accepted_ts = accepted_df["event_ts"].max()
+            latest_full_end = max_accepted_ts.floor(f"{slide_seconds}s")
+            latest_full_start = latest_full_end - window_delta
+            has_contiguous_full = bool(
+                (
+                    (accepted_df["event_ts"] >= latest_full_start)
+                    & (accepted_df["event_ts"] < latest_full_end)
+                ).any()
+            )
+            if has_contiguous_full:
+                window_starts = [ws for ws in window_starts if (ws + window_delta) <= max_accepted_ts]
+
+        # Sort accepted and dropped frames once for O(log N) binary-search window slicing
+        accepted_sorted = accepted_df.sort_values("event_ts").reset_index(drop=True)
+        dropped_sorted = dropped_df.sort_values("event_ts").reset_index(drop=True)
+        acc_ts_arr = accepted_sorted["event_ts"].to_numpy()
+        drop_ts_arr = dropped_sorted["event_ts"].to_numpy()
 
         window_rows: List[Dict[str, Any]] = []
         cat_rows: List[Dict[str, Any]] = []
 
         for w_start in window_starts:
-            w_end = w_start + timedelta(seconds=window_seconds)
-            acc_mask = (accepted_df["event_ts"] >= w_start) & (accepted_df["event_ts"] < w_end)
-            win_events = accepted_df.loc[acc_mask]
-            drop_mask = (dropped_df["event_ts"] >= w_start) & (dropped_df["event_ts"] < w_end)
-            dropped_in_win = int(drop_mask.sum())
+            w_end = w_start + window_delta
+            w_start_np = np.datetime64(w_start)
+            w_end_np = np.datetime64(w_end)
+
+            a_lo = int(np.searchsorted(acc_ts_arr, w_start_np, side="left"))
+            a_hi = int(np.searchsorted(acc_ts_arr, w_end_np, side="left"))
+            win_events = accepted_sorted.iloc[a_lo:a_hi]
+
+            d_lo = int(np.searchsorted(drop_ts_arr, w_start_np, side="left"))
+            d_hi = int(np.searchsorted(drop_ts_arr, w_end_np, side="left"))
+            dropped_in_win = d_hi - d_lo
 
             if win_events.empty and dropped_in_win == 0:
                 continue

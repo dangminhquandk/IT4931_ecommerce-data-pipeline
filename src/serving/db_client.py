@@ -7,12 +7,15 @@ Serving Layer Database Manager (Proposal Section III.4 & Note 8 Lambda Architect
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Iterator, List, Optional
 
+import numpy as np
 import pandas as pd
 
 from src.config import BASE_DIR, DB_CONFIG, DatabaseConfig
@@ -20,6 +23,45 @@ from src.config import BASE_DIR, DB_CONFIG, DatabaseConfig
 logger = logging.getLogger(__name__)
 
 _SAFE_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_EXPECTED_TABLES = frozenset(
+    {
+        "batch_revenue_summary",
+        "batch_top_products",
+        "batch_order_status_summary",
+        "batch_customer_segments",
+        "data_quality_report",
+        "streaming_window_metrics",
+        "streaming_category_metrics",
+        "benchmark_results",
+        "storage_comparison",
+        "rowgroup_experiments",
+        "quarantine_records",
+    }
+)
+_EXPECTED_VIEWS = frozenset({"v_lambda_unified_sales"})
+
+
+def _normalize_sql_value(value: Any, using_postgres: bool) -> Any:
+    """Normalize Pandas/NumPy scalars and timestamps for psycopg2 and sqlite3 bindings."""
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, pd.Timestamp):
+        ts = value.tz_localize(None) if value.tzinfo is not None else value
+        return ts.to_pydatetime() if using_postgres else ts.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, np.datetime64):
+        ts = pd.Timestamp(value)
+        return ts.to_pydatetime() if using_postgres else ts.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=None) if value.tzinfo is not None else value
+        return dt if using_postgres else dt.strftime("%Y-%m-%d %H:%M:%S")
+    if hasattr(value, "item"):
+        return value.item()
+    return value
 
 
 def _validate_identifier(name: str, kind: str = "identifier") -> str:
@@ -69,6 +111,7 @@ class ServingDatabaseClient:
                 self._engine = engine
                 self._using_postgres = True
                 logger.info("Connected to PostgreSQL Serving Layer at %s", self.config.host)
+                self.ensure_schema()
                 return
             except Exception as exc:
                 if self.config.require_postgres:
@@ -86,9 +129,60 @@ class ServingDatabaseClient:
         self.config.sqlite_fallback_path.parent.mkdir(parents=True, exist_ok=True)
         self.ensure_schema()
 
+    @contextlib.contextmanager
+    def _sqlite_connect(self, write: bool = False) -> Iterator[sqlite3.Connection]:
+        """Open SQLite connection with busy_timeout; enable WAL only on write paths to avoid dirtying read-only opens."""
+        conn = sqlite3.connect(self.config.sqlite_fallback_path, timeout=5.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            if write:
+                conn.execute("PRAGMA journal_mode=WAL;")
+            yield conn
+        finally:
+            conn.close()
+
+    def _schema_complete(self) -> bool:
+        """Check whether all expected Serving Layer tables and views already exist."""
+        if self._using_postgres and self._engine is not None:
+            from sqlalchemy import text
+
+            with self._engine.connect() as conn:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        text(
+                            "SELECT table_name FROM information_schema.tables "
+                            "WHERE table_schema = 'public'"
+                        )
+                    ).fetchall()
+                }
+                views = {
+                    row[0]
+                    for row in conn.execute(
+                        text(
+                            "SELECT table_name FROM information_schema.views "
+                            "WHERE table_schema = 'public'"
+                        )
+                    ).fetchall()
+                }
+            return _EXPECTED_TABLES.issubset(tables) and _EXPECTED_VIEWS.issubset(views)
+
+        if not self.config.sqlite_fallback_path.exists():
+            return False
+        with self._sqlite_connect(write=False) as conn:
+            rows = conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view')"
+            ).fetchall()
+        tables = {name for typ, name in rows if typ == "table"}
+        views = {name for typ, name in rows if typ == "view"}
+        return _EXPECTED_TABLES.issubset(tables) and _EXPECTED_VIEWS.issubset(views)
+
     def ensure_schema(self) -> None:
         """Initialize Serving Layer tables & views if they do not exist."""
         if self._schema_initialized:
+            return
+        if self._schema_complete():
+            self._schema_initialized = True
             return
         init_sql_path = BASE_DIR / "sql" / "init.sql"
         if not init_sql_path.exists():
@@ -100,7 +194,27 @@ class ServingDatabaseClient:
                 from sqlalchemy import text
 
                 with self._engine.begin() as conn:
-                    conn.execute(text(raw_sql))
+                    conn.execute(text("SELECT pg_advisory_xact_lock(4931001)"))
+                    existing = {
+                        row[0]
+                        for row in conn.execute(
+                            text(
+                                "SELECT table_name FROM information_schema.tables "
+                                "WHERE table_schema = 'public'"
+                            )
+                        ).fetchall()
+                    }
+                    existing_views = {
+                        row[0]
+                        for row in conn.execute(
+                            text(
+                                "SELECT table_name FROM information_schema.views "
+                                "WHERE table_schema = 'public'"
+                            )
+                        ).fetchall()
+                    }
+                    if not (_EXPECTED_TABLES.issubset(existing) and _EXPECTED_VIEWS.issubset(existing_views)):
+                        conn.execute(text(raw_sql))
             else:
                 # Adapt PostgreSQL SERIAL & CREATE OR REPLACE VIEW syntax for SQLite compatibility
                 sqlite_sql = raw_sql.replace(
@@ -108,17 +222,23 @@ class ServingDatabaseClient:
                 )
                 sqlite_sql = re.sub(
                     r"CREATE\s+OR\s+REPLACE\s+VIEW\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+AS",
-                    r"DROP VIEW IF EXISTS \1;\nCREATE VIEW \1 AS",
+                    r"CREATE VIEW IF NOT EXISTS \1 AS",
                     sqlite_sql,
                     flags=re.IGNORECASE,
                 )
-                with sqlite3.connect(self.config.sqlite_fallback_path) as conn:
+                with self._sqlite_connect(write=True) as conn:
                     conn.executescript(sqlite_sql)
                     conn.commit()
             self._schema_initialized = True
         except Exception:
             self._schema_initialized = False
             raise
+
+    def close(self) -> None:
+        """Release underlying SQLAlchemy connection pool resources."""
+        if self._engine is not None:
+            self._engine.dispose()
+            self._engine = None
 
     def _table_exists(self, table_name: str) -> bool:
         _validate_identifier(table_name, "table name")
@@ -134,7 +254,7 @@ class ServingDatabaseClient:
                     {"t": table_name},
                 ).fetchone()
                 return row is not None
-        with sqlite3.connect(self.config.sqlite_fallback_path) as conn:
+        with self._sqlite_connect(write=False) as conn:
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                 (table_name,),
@@ -185,13 +305,54 @@ class ServingDatabaseClient:
                         chunksize=500,
                     )
         else:
-            with sqlite3.connect(self.config.sqlite_fallback_path) as conn:
+            with self._sqlite_connect(write=True) as conn:
                 if if_exists == "replace" and exists:
                     conn.execute(f"DELETE FROM {table_name}")
                     if not df.empty:
                         df.to_sql(table_name, conn, if_exists="append", index=False)
                 elif not df.empty or not exists:
                     df.to_sql(table_name, conn, if_exists=if_exists, index=False)
+                conn.commit()
+
+    def replace_rows_by_column(
+        self,
+        df: pd.DataFrame,
+        table_name: str,
+        filter_column: str,
+        filter_value: Any,
+    ) -> None:
+        """Atomically replace only rows matching `filter_column = filter_value` inside one transaction."""
+        _validate_identifier(table_name, "table name")
+        _validate_identifier(filter_column, "filter column")
+        for col in df.columns:
+            _validate_identifier(str(col), "column name")
+        self.ensure_schema()
+
+        if self._using_postgres and self._engine is not None:
+            from sqlalchemy import text
+
+            with self._engine.begin() as conn:
+                conn.execute(
+                    text(f"DELETE FROM {table_name} WHERE {filter_column} = :val"),
+                    {"val": filter_value},
+                )
+                if not df.empty:
+                    df.to_sql(
+                        table_name,
+                        conn,
+                        if_exists="append",
+                        index=False,
+                        method="multi",
+                        chunksize=500,
+                    )
+        else:
+            with self._sqlite_connect(write=True) as conn:
+                conn.execute(
+                    f"DELETE FROM {table_name} WHERE {filter_column} = ?",
+                    (filter_value,),
+                )
+                if not df.empty:
+                    df.to_sql(table_name, conn, if_exists="append", index=False)
                 conn.commit()
 
     def upsert_dataframe(
@@ -228,9 +389,9 @@ class ServingDatabaseClient:
         else:
             conflict_clause = f"ON CONFLICT ({conflict_list}) DO NOTHING"
 
-        # Normalize NaN/NaT to None so both psycopg2 and sqlite3 store SQL NULL
+        # Normalize NaN/NaT, NumPy scalars, and Timestamp/datetime values for psycopg2 and sqlite3
         records = [
-            {c: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v)) for c, v in zip(cols, row)}
+            {c: _normalize_sql_value(v, self._using_postgres) for c, v in zip(cols, row)}
             for row in deduped[cols].itertuples(index=False, name=None)
         ]
 
@@ -245,7 +406,7 @@ class ServingDatabaseClient:
             placeholders = ", ".join("?" for _ in cols)
             sql = f"INSERT INTO {table_name} ({col_list}) VALUES ({placeholders}) {conflict_clause}"
             rows = [tuple(rec[c] for c in cols) for rec in records]
-            with sqlite3.connect(self.config.sqlite_fallback_path) as conn:
+            with self._sqlite_connect(write=True) as conn:
                 conn.executemany(sql, rows)
                 conn.commit()
 
@@ -263,7 +424,7 @@ class ServingDatabaseClient:
             if self._using_postgres and self._engine is not None:
                 result = pd.read_sql_query(sql_query, self._engine)
             else:
-                with sqlite3.connect(self.config.sqlite_fallback_path) as conn:
+                with self._sqlite_connect(write=False) as conn:
                     result = pd.read_sql_query(sql_query, conn)
             self.last_error = None
             return result

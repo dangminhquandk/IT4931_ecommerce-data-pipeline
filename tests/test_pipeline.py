@@ -10,6 +10,8 @@ Verifies:
 
 from __future__ import annotations
 
+import tempfile
+import unittest
 from pathlib import Path
 
 import pandas as pd
@@ -130,4 +132,17 @@ def test_end_to_end_pipeline_and_benchmark(tmp_path: Path) -> None:
         ].iloc[0]
     )
     assert part_bytes < csv_bytes
+    db.close()
+
+
+class TestEndToEndPipeline(unittest.TestCase):
+    """unittest wrapper so `python -m unittest discover -s tests` runs the full E2E pipeline."""
+
+    def test_end_to_end_pipeline_and_benchmark(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            test_end_to_end_pipeline_and_benchmark(Path(td))
+
+
+if __name__ == "__main__":
+    unittest.main()
 

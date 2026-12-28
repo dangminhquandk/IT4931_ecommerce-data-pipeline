@@ -3,6 +3,8 @@ name = "it4931-ecommerce-data-pipeline"
 version = "1.0.0"
 description = "Real-Time E-Commerce Big Data Pipeline (HDFS, Parquet, Snappy, Spark Batch/Streaming, Kafka, PostgreSQL, Streamlit) - IT4931 Group 3"
 readme = "README.md"
+# Note: Python 3.10–3.11 is recommended for pyspark==3.5.1 (Docker containers use Python 3.11);
+# local PyArrow/Streamlit standalone execution also works on Python 3.12+.
 requires-python = ">=3.10"
 
 [tool.pytest.ini_options]

@@ -1,0 +1,33 @@
+# VCS & Python environments
+.git
+.gitignore
+.venv
+venv
+env
+__pycache__
+**/__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.DS_Store
+Thumbs.db
+
+# Heavy local datasets, generated Parquet/checkpoints & docs (not needed in container images)
+data/dataset kaggle/
+data/raw/
+data/refined/
+data/partitioned/
+data/checkpoints/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.parquet
+*.snappy.parquet
+*.pdf
+docs/
+notebooks/
+tests/
+spark-warehouse/
+metastore_db/
+derby.log
+.env

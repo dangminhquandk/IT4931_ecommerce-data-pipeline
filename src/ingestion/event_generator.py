@@ -18,7 +18,6 @@ import json
 import logging
 import random
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -66,7 +65,7 @@ class ClickstreamEventGenerator:
             if user_id not in self.active_sessions and len(self.active_sessions) >= MAX_ACTIVE_SESSIONS:
                 oldest_user = next(iter(self.active_sessions))
                 self.active_sessions.pop(oldest_user, None)
-            self.active_sessions[user_id] = f"SESS_{uuid.uuid4().hex[:12].upper()}"
+            self.active_sessions[user_id] = f"SESS_{self.rng.getrandbits(48):012X}"
         session_id = self.active_sessions[user_id]
 
         product_num = int(self.rng.paretovariate(1.2)) % self.num_products + 1
@@ -96,7 +95,7 @@ class ClickstreamEventGenerator:
         event_time = now - timedelta(seconds=delay_seconds)
 
         return {
-            "event_id": f"EVT_{uuid.uuid4().hex[:14].upper()}",
+            "event_id": f"EVT_{self.rng.getrandbits(56):014X}",
             "user_id": user_id,
             "product_id": product_id,
             "event_type": event_type,
@@ -137,9 +136,11 @@ class ClickstreamEventGenerator:
             for idx in range(per_type):
                 dup = dict(events[idx % len(events)])
                 events.append(dup)
-            # 2. Future clock-skew timestamps (+25 minutes ahead)
+            # 2. Future clock-skew timestamps (+25 minutes ahead, independent of random late lag)
             for _ in range(per_type):
-                ev = self.generate_single_event(reference_time=current_time + timedelta(minutes=25))
+                skew_ts = current_time + timedelta(minutes=25)
+                ev = self.generate_single_event(reference_time=skew_ts)
+                ev["timestamp"] = skew_ts.strftime("%Y-%m-%d %H:%M:%S")
                 ev["is_late"] = False
                 ev["delay_seconds"] = -1500
                 events.append(ev)
@@ -196,7 +197,7 @@ class ClickstreamEventGenerator:
             value_serializer=lambda v: json.dumps(v).encode("utf-8"),
         )
 
-        interval = 1.0 / max(1.0, self.config.events_per_second)
+        interval = 1.0 / max(0.1, self.config.events_per_second)
         sent = 0
         try:
             while max_events is None or sent < max_events:

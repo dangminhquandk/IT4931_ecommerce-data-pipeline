@@ -12,11 +12,13 @@ Presentation layer only: every figure is read from the serving layer or from src
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, Iterator
 from urllib.parse import urlparse
 
 import pandas as pd
@@ -160,6 +162,14 @@ def pct_change(new: float, old: float) -> float | None:
     return None if not old else (new - old) * 100.0 / old
 
 
+def _stretch_kwargs(fn: Any) -> Dict[str, Any]:
+    """Use width='stretch' on Streamlit >=1.50 (no deprecation warning) and use_container_width on 1.35."""
+    params = inspect.signature(fn).parameters
+    if "width" in params:
+        return {"width": "stretch"}
+    return {"use_container_width": True}
+
+
 def html(markup: str) -> None:
     st.markdown(markup, unsafe_allow_html=True)
 
@@ -168,16 +178,22 @@ def chart(fig: go.Figure, height: int = 320) -> None:
     fig.update_layout(height=height, template="plotly_white+liquid",
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                       font=dict(family=ui.FONT, size=12, color=ui.TEXT))
-    st.plotly_chart(fig, use_container_width=True, theme=None, config=ui.PLOTLY_CONFIG)
+    st.plotly_chart(fig, theme=None, config=ui.PLOTLY_CONFIG, **_stretch_kwargs(st.plotly_chart))
 
 
 def data_table(columns: list[dict], rows: list[list[tuple[object, str]]], page_size: int = 8) -> None:
     doc, height = ui.table_html(columns, rows, page_size)
-    components.html(doc, height=height, scrolling=False)
+    if hasattr(st, "iframe"):
+        st.iframe(doc, height=height)
+    else:
+        components.html(doc, height=height, scrolling=False)
 
 
-def panel():
-    return st.container(border=True)
+@contextmanager
+def panel() -> Iterator[None]:
+    with st.container(border=True):
+        html('<span class="marker panel-anchor"></span>')
+        yield
 
 
 # =============================================================================
@@ -193,10 +209,11 @@ def render_shell(db: ServingDatabaseClient, infra: Dict[str, str | None]) -> str
         st.query_params["view"] = st.session_state["view"]
 
     with st.container(border=True):
+        html('<span class="marker nav-anchor"></span>')
         c_brand, c_nav, c_status = st.columns([3.1, 5.4, 3.1])
         with c_brand:
             html(
-                '<div class="brand"><span class="nav-anchor"></span>'
+                '<div class="brand">'
                 f'<span class="brand-mark">{ui.icon("layers", 20)}</span>'
                 '<div style="min-width:0"><div class="brand-name">E-Commerce Big Data Pipeline</div>'
                 '<div class="brand-sub">IT4931 · Nhóm 3 · Lambda Architecture</div></div></div>'
@@ -265,15 +282,19 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
         )
 
     # ---- KPI tiles
-    total_batch_orders = int(rev_df["total_orders"].sum())
-    total_batch_rev = float(rev_df["total_revenue"].sum())
-    completed = int(rev_df["completed_orders"].sum())
-    monthly = rev_df.groupby(["year", "month"], as_index=False)["total_revenue"].sum().sort_values(["year", "month"])
+    total_batch_orders = int(rev_df["total_orders"].sum()) if not rev_df.empty else 0
+    total_batch_rev = float(rev_df["total_revenue"].sum()) if not rev_df.empty else 0.0
+    completed = int(rev_df["completed_orders"].sum()) if not rev_df.empty else 0
+    monthly = (
+        rev_df.groupby(["year", "month"], as_index=False)["total_revenue"].sum().sort_values(["year", "month"])
+        if not rev_df.empty
+        else pd.DataFrame(columns=["year", "month", "total_revenue"])
+    )
     rev_trend = pct_change(monthly["total_revenue"].iloc[-1], monthly["total_revenue"].iloc[-2]) if len(monthly) > 1 else None
     last_m = f"T{int(monthly['month'].iloc[-1])}" if len(monthly) else ""
     prev_m = f"T{int(monthly['month'].iloc[-2])}" if len(monthly) > 1 else ""
 
-    raw_records = int(qual_df["raw_records_count"].iloc[0]) if not qual_df.empty else total_batch_orders
+    raw_records = int(qual_df["raw_records_count"].max()) if not qual_df.empty else total_batch_orders
     sw = stream_df.assign(_ts=pd.to_datetime(stream_df["window_start"])).sort_values("_ts") if not stream_df.empty else stream_df
     total_stream_events = int(sw["total_events"].sum()) if not sw.empty else 0
     latest_active_users = int(sw.iloc[-1]["active_users"]) if not sw.empty else 0
@@ -329,9 +350,21 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
     with c1, panel():
         html(ui.card_head("Dung lượng 3 tầng lưu trữ HDFS", "Raw CSV → Refined Parquet (Snappy) → Partitioned Parquet theo year/month.", "drive"))
         if not storage_df.empty:
-            sd = storage_df.copy()
-            sd["short"] = ["Raw CSV", "Refined Parquet", "Partitioned Parquet"][: len(sd)]
-            colors = [ui.SLATE, ui.ACCENT, ui.PRIMARY][: len(sd)]
+            sd = storage_df.sort_values("storage_layer").reset_index(drop=True)
+
+            def _tier_short(label: str) -> str:
+                low = str(label).lower()
+                if "raw" in low or "csv" in low:
+                    return "Raw CSV"
+                if "partitioned" in low and "unpartitioned" not in low:
+                    return "Partitioned Parquet"
+                if "refined" in low or "unpartitioned" in low:
+                    return "Refined Parquet"
+                return str(label)
+
+            sd["short"] = sd["storage_layer"].map(_tier_short)
+            palette = [ui.SLATE, ui.ACCENT, ui.PRIMARY]
+            colors = [palette[i % len(palette)] for i in range(len(sd))]
             fig = go.Figure(go.Bar(
                 x=sd["short"], y=sd["total_size_mb"], marker=dict(color=colors, cornerradius=8),
                 text=[f"{v:,.2f} MB · {r:.2f}×" for v, r in zip(sd["total_size_mb"], sd["compression_ratio"])],
@@ -345,11 +378,25 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
             if len(sd) >= 2 and float(sd["total_size_mb"].iloc[0]) > 0:
                 raw_mb, ref_mb = float(sd["total_size_mb"].iloc[0]), float(sd["total_size_mb"].iloc[1])
                 part_mb = float(sd["total_size_mb"].iloc[-1])
+                diff_mb = part_mb - ref_mb
+                if diff_mb >= 0.01:
+                    part_note = (
+                        f"Bản phân vùng lớn hơn {diff_mb:,.2f} MB vì mỗi thư mục tháng có footer và từ điển riêng, "
+                        f"đổi lại khả năng bỏ qua cả thư mục khi truy vấn."
+                    )
+                elif diff_mb <= -0.01:
+                    part_note = (
+                        f"Bản phân vùng nhỏ hơn {abs(diff_mb):,.2f} MB nhờ từ điển cục bộ theo từng tháng gọn hơn "
+                        f"và đồng thời hỗ trợ bỏ qua thư mục khi truy vấn."
+                    )
+                else:
+                    part_note = "Bản phân vùng có dung lượng tương đương Refined Parquet nhưng hỗ trợ bỏ qua thư mục khi truy vấn."
                 html(ui.insight(
                     f"Parquet + Snappy giảm dung lượng từ <b>{raw_mb:,.2f} MB</b> xuống <b>{ref_mb:,.2f} MB</b> "
-                    f"(<b>{(1 - ref_mb / raw_mb) * 100:.1f}%</b>). Bản phân vùng lớn hơn {part_mb - ref_mb:,.2f} MB vì mỗi "
-                    f"thư mục tháng có footer và từ điển riêng, đổi lại khả năng bỏ qua cả thư mục khi truy vấn."
+                    f"(<b>{(1 - ref_mb / raw_mb) * 100:.1f}%</b>). {part_note}"
                 ))
+        else:
+            st.info("Chưa có dữ liệu so sánh 3 tầng lưu trữ HDFS.")
     with c2, panel():
         html(ui.card_head("Cấu hình kiến trúc", "Giá trị đọc trực tiếp từ src/config.py và kết nối hiện tại.", "sliders"))
         html(ui.spec_list([
@@ -380,6 +427,8 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
                  for r in qual_df.itertuples()],
                 page_size=8,
             )
+        else:
+            st.info("Chưa có báo cáo chất lượng dữ liệu (Veracity).")
 
     unified_df = t.get("v_lambda_unified_sales", pd.DataFrame())
     quarantine_df = t.get("quarantine_records", pd.DataFrame())
@@ -418,11 +467,17 @@ def render_overview(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra
 
 
 def architecture_svg(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infra: Dict[str, str | None]) -> str:
-    qual_df, storage_df, stream_df = t["data_quality_report"], t["storage_comparison"], t["streaming_window_metrics"]
-    raw = int(qual_df["raw_records_count"].iloc[0]) if not qual_df.empty else 0
-    clean = int(qual_df["clean_records_retained"].iloc[-1]) if not qual_df.empty else 0
-    sizes = " → ".join(f"{v:,.1f}" for v in storage_df["total_size_mb"]) + " MB" if not storage_df.empty else "—"
-    n_tables = sum(1 for d in t.values() if not d.empty)
+    qual_df, storage_df = t["data_quality_report"], t["storage_comparison"]
+    raw = int(qual_df["raw_records_count"].max()) if not qual_df.empty else 0
+    clean = int(qual_df["clean_records_retained"].min()) if not qual_df.empty else 0
+    if not storage_df.empty:
+        sd_sorted = storage_df.sort_values("storage_layer")
+        sizes = " → ".join(f"{v:,.1f}" for v in sd_sorted["total_size_mb"]) + " MB"
+    else:
+        sizes = "—"
+    n_tables = sum(1 for name in TABLES if not t.get(name, pd.DataFrame()).empty)
+    has_view = not t.get("v_lambda_unified_sales", pd.DataFrame()).empty
+    serving_summary = f"{n_tables} bảng · 1 view" if has_view else f"{n_tables} bảng có dữ liệu"
     spark_ok, kafka_ok, hdfs_ok = bool(infra.get("spark")), bool(infra.get("kafka")), bool(infra.get("hdfs"))
 
     def node(x, y, w, title, sub, value, ic, status=None, h=92):
@@ -439,16 +494,16 @@ def architecture_svg(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infr
             f'<text class="t3" x="{x + 14}" y="{y + 76}">{ui.esc(value)}</text></g>'
         )
 
-    def edge(d, color, label=None, lx=0, ly=0):
+    def edge(d, color, prefix="w", label=None, lx=0, ly=0):
         lbl = f'<text class="lbl" x="{lx}" y="{ly}">{ui.esc(label)}</text>' if label else ""
         return (
-            f'<path class="edge" d="{d}" stroke="{color}" stroke-opacity=".28" marker-end="url(#ah-{color[1:]})"/>'
+            f'<path class="edge" d="{d}" stroke="{color}" stroke-opacity=".28" marker-end="url(#ah-{prefix}-{color[1:]})"/>'
             f'<path class="flow" d="{d}" stroke="{color}"/>{lbl}'
         )
 
-    def marker(color):
+    def marker(color, prefix="w"):
         return (
-            f'<marker id="ah-{color[1:]}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">'
+            f'<marker id="ah-{prefix}-{color[1:]}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">'
             f'<path d="M0 0L10 5L0 10z" fill="{color}" fill-opacity=".55"/></marker>'
         )
 
@@ -458,48 +513,49 @@ def architecture_svg(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infr
     cols = [(16, "Nguồn dữ liệu"), (262, "Thu thập & lưu trữ"), (528, "Xử lý"), (798, "Phục vụ"), (1016, "Trực quan")]
     head = "".join(f'<text class="col" x="{x + 2}" y="26">{ui.esc(lbl)}</text>' for x, lbl in cols)
     body = "".join([
-        edge("M192 102 H254", ui.NAVY),
-        edge("M192 258 H254", ui.ACCENT),
-        edge("M360 212 V156", ui.ACCENT, "lưu bản thô", 368, 188),
-        edge("M458 102 H520", ui.NAVY),
-        edge("M458 258 H520", ui.ACCENT),
-        edge("M728 102 C766 102 760 160 790 160", ui.NAVY),
-        edge("M728 258 C766 258 760 200 790 200", ui.ACCENT),
-        edge("M974 180 H1008", ui.PRIMARY),
+        edge("M192 102 H254", ui.NAVY, "w"),
+        edge("M192 258 H254", ui.ACCENT, "w"),
+        edge("M360 212 V156", ui.ACCENT, "w", "lưu bản thô", 368, 188),
+        edge("M458 102 H520", ui.NAVY, "w"),
+        edge("M458 258 H520", ui.ACCENT, "w"),
+        edge("M728 102 C766 102 760 160 790 160", ui.NAVY, "w"),
+        edge("M728 258 C766 258 760 200 790 200", ui.ACCENT, "w"),
+        edge("M974 180 H1008", ui.PRIMARY, "w"),
         node(16, 56, 176, "Historical CSV", "Giao dịch lịch sử", f"{raw:,} bản ghi", "file"),
         node(16, 212, 176, "Event Generator", "Clickstream JSON", f"{KAFKA_CONFIG.events_per_second:g} sự kiện/giây", "pointer"),
         node(262, 56, 196, "HDFS", "Raw → Refined → Partitioned", sizes, "drive", st_(hdfs_ok)),
         node(262, 212, 196, "Apache Kafka", f"topic {KAFKA_CONFIG.topic}", f"{KAFKA_CONFIG.num_partitions} partitions · key user_id", "radio", st_(kafka_ok)),
         node(528, 56, 200, "Batch Layer", "Spark SQL · MLlib K-Means", f"{clean:,} bản ghi sạch", "cpu", st_(spark_ok)),
         node(528, 212, 200, "Speed Layer", f"Cửa sổ {window}", f"Watermark {vi_duration(STREAMING_CONFIG.watermark_delay)}", "activity", st_(spark_ok)),
-        node(798, 134, 176, "Serving Layer", "PostgreSQL" if db.is_postgres else "SQLite (fallback)", f"{n_tables} bảng có dữ liệu", "database", db_state),
+        node(798, 134, 176, "Serving Layer", "PostgreSQL" if db.is_postgres else "SQLite (fallback)", serving_summary, "database", db_state),
         node(1016, 134, 128, "Dashboard", "Streamlit", "Đang xem", "monitor"),
     ])
-    defs = "<defs>" + marker(ui.NAVY) + marker(ui.ACCENT) + marker(ui.PRIMARY) + "</defs>"
-    # Narrow screens: the same graph stacked top-to-bottom, with shorter secondary lines.
+    defs_w = "<defs>" + marker(ui.NAVY, "w") + marker(ui.ACCENT, "w") + marker(ui.PRIMARY, "w") + "</defs>"
+    defs_t = "<defs>" + marker(ui.NAVY, "t") + marker(ui.ACCENT, "t") + marker(ui.PRIMARY, "t") + "</defs>"
+    # Narrow screens: the same graph stacked top-to-bottom, with dedicated <defs> so markers render on mobile.
     tall = "".join([
-        edge("M88 100 V132", ui.NAVY),
-        edge("M272 100 V132", ui.ACCENT),
-        edge("M188 186 H180", ui.ACCENT),
-        edge("M88 232 V264", ui.NAVY),
-        edge("M272 232 V264", ui.ACCENT),
-        edge("M88 364 C88 386 128 380 138 398", ui.NAVY),
-        edge("M272 364 C272 386 232 380 222 398", ui.ACCENT),
-        edge("M180 496 V528", ui.PRIMARY),
+        edge("M88 100 V132", ui.NAVY, "t"),
+        edge("M272 100 V132", ui.ACCENT, "t"),
+        edge("M188 186 H180", ui.ACCENT, "t"),
+        edge("M88 232 V264", ui.NAVY, "t"),
+        edge("M272 232 V264", ui.ACCENT, "t"),
+        edge("M88 364 C88 386 128 380 138 398", ui.NAVY, "t"),
+        edge("M272 364 C272 386 232 380 222 398", ui.ACCENT, "t"),
+        edge("M180 496 V528", ui.PRIMARY, "t"),
         node(4, 8, 168, "Historical CSV", "Giao dịch lịch sử", f"{raw:,} bản ghi", "file"),
         node(188, 8, 168, "Event Generator", "Clickstream JSON", f"{KAFKA_CONFIG.events_per_second:g} sự kiện/giây", "pointer"),
         node(4, 140, 168, "HDFS", "3 tầng lưu trữ", sizes, "drive", st_(hdfs_ok)),
         node(188, 140, 168, "Apache Kafka", f"{KAFKA_CONFIG.num_partitions} partitions", KAFKA_CONFIG.topic, "radio", st_(kafka_ok)),
         node(4, 272, 168, "Batch Layer", "Spark SQL · MLlib", f"{clean:,} bản ghi", "cpu", st_(spark_ok)),
         node(188, 272, 168, "Speed Layer", f"Cửa sổ {window}", f"Watermark {vi_duration(STREAMING_CONFIG.watermark_delay)}", "activity", st_(spark_ok)),
-        node(96, 404, 168, "Serving Layer", "PostgreSQL" if db.is_postgres else "SQLite (fallback)", f"{n_tables} bảng có dữ liệu", "database", db_state),
+        node(96, 404, 168, "Serving Layer", "PostgreSQL" if db.is_postgres else "SQLite (fallback)", serving_summary, "database", db_state),
         node(96, 536, 168, "Dashboard", "Streamlit", "Đang xem", "monitor"),
     ])
     label = "Sơ đồ luồng dữ liệu Lambda: nguồn, Kafka và HDFS, Batch và Speed layer, Serving, Dashboard"
     return (
         f'<div class="arch-wrap"><svg class="arch arch-wide" viewBox="0 0 1160 320" role="img" aria-label="{label}">'
-        f"{defs}{head}{body}</svg>"
-        f'<svg class="arch arch-tall" viewBox="0 0 360 636" role="img" aria-label="{label}">{tall}</svg></div>'
+        f"{defs_w}{head}{body}</svg>"
+        f'<svg class="arch arch-tall" viewBox="0 0 360 636" role="img" aria-label="{label}">{defs_t}{tall}</svg></div>'
     )
 
 
@@ -509,6 +565,11 @@ def architecture_svg(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient, infr
 def render_batch(t: Dict[str, pd.DataFrame]) -> None:
     rev_df, top10_df = t["batch_revenue_summary"], t["batch_top_products"]
     status_df, seg_df = t["batch_order_status_summary"], t["batch_customer_segments"]
+
+    if rev_df.empty:
+        html(ui.page_head("Batch Analytics", "Chưa có dữ liệu Batch Layer trong tầng Serving."))
+        st.info("Chưa có dữ liệu tổng hợp Batch Analytics (`batch_revenue_summary`).")
+        return
 
     html(ui.page_head(
         "Batch Analytics",
@@ -533,7 +594,7 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
                                     placeholder="Tất cả danh mục")
         with f3:
             st.write("")
-            if st.button("Đặt lại", use_container_width=True, key="b_reset"):
+            if st.button("Đặt lại", key="b_reset", **_stretch_kwargs(st.button)):
                 for k in ("b_period", "b_cats"):
                     st.session_state.pop(k, None)
                 st.rerun()
@@ -566,8 +627,9 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
             fig.update_yaxes(title_text="Số đơn", showgrid=False, tickformat="~s", secondary_y=True)
             chart(fig, 330)
             peak = monthly.loc[monthly["total_revenue"].idxmax()]
-            q4 = monthly[monthly["period"].str[-2:].isin(["10", "11", "12"])]["total_revenue"].sum()
-            share = q4 * 100 / max(1.0, monthly["total_revenue"].sum())
+            q4 = float(monthly[monthly["period"].str[-2:].isin(["10", "11", "12"])]["total_revenue"].sum())
+            monthly_sum = float(monthly["total_revenue"].sum())
+            share = (q4 * 100.0 / monthly_sum) if monthly_sum > 0 else 0.0
             html(ui.insight(
                 f"Đỉnh doanh thu ở <b>{peak['period']}</b> với <b>{money(peak['total_revenue'])}</b>. "
                 + (f"Quý 4 chiếm <b>{share:.1f}%</b> doanh thu trong khoảng đã chọn." if q4 > 0 else "")
@@ -594,9 +656,11 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
             fig.update_yaxes(showline=False)
             chart(fig, 330)
             top = cat.iloc[-1]
+            cat_total_rev = float(cat["total_revenue"].sum())
+            cat_share = (float(top["total_revenue"]) * 100.0 / cat_total_rev) if cat_total_rev > 0 else 0.0
             html(ui.insight(
-                f"<b>{pretty_category(top['category'])}</b> dẫn đầu với "
-                f"<b>{top['total_revenue'] * 100 / max(1.0, cat['total_revenue'].sum()):.1f}%</b> doanh thu."
+                f"<b>{ui.esc(pretty_category(top['category']))}</b> dẫn đầu với "
+                f"<b>{cat_share:.1f}%</b> doanh thu."
             ))
 
     c3, c4 = st.columns([3, 2])
@@ -621,12 +685,15 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
             chart(fig, 380)
             lead = top10_df.sort_values("total_revenue").iloc[-1]
             best_margin = top10_df.loc[top10_df["profit_margin_pct"].idxmax()]
-            top10_sum = max(1.0, float(top10_df["total_revenue"].sum()))
+            top10_sum = float(top10_df["total_revenue"].sum())
+            lead_share = (float(lead["total_revenue"]) * 100.0 / top10_sum) if top10_sum > 0 else 0.0
             html(ui.insight(
-                f"<b>{ui.esc(lead['product_name'])}</b> chiếm <b>{lead['total_revenue'] * 100 / top10_sum:.1f}%</b> "
+                f"<b>{ui.esc(lead['product_name'])}</b> chiếm <b>{lead_share:.1f}%</b> "
                 f"doanh thu của nhóm Top 10; biên lợi nhuận cao nhất thuộc <b>{ui.esc(best_margin['product_name'])}</b> "
                 f"({best_margin['profit_margin_pct']:.1f}%)."
             ))
+        else:
+            st.info("Chưa có dữ liệu Top 10 sản phẩm.")
     with c4, panel():
         html(ui.card_head("Phân bố trạng thái đơn hàng", "Tỷ lệ theo số đơn · toàn bộ lịch sử.", "grid"))
         if not status_df.empty:
@@ -652,6 +719,8 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
                 f"<b>{done * 100 / total:.1f}%</b> đơn hoàn tất; hủy, trả và hoàn tiền cộng lại "
                 f"<b>{lost * 100 / total:.1f}%</b>."
             ))
+        else:
+            st.info("Chưa có dữ liệu phân bố trạng thái đơn hàng.")
 
     with panel():
         html(ui.card_head("Phân khúc khách hàng RFM (K-Means, k = 4)",
@@ -685,6 +754,8 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
                 f"<b>{ui.esc(top_seg['segment_name'])}</b> chiếm <b>{top_seg['cust_pct']:.1f}%</b> khách hàng nhưng tạo "
                 f"<b>{top_seg['share_of_revenue_pct']:.1f}%</b> doanh thu, chi tiêu TB {money(top_seg['avg_monetary_spend'])}."
             ))
+        else:
+            st.info("Chưa có dữ liệu phân khúc khách hàng RFM.")
 
     with panel():
         html(ui.card_head("Bảng Top 10 sản phẩm", "Bấm tiêu đề cột để sắp xếp.", "file"))
@@ -699,6 +770,8 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
                   (r.profit_margin_pct, f"{r.profit_margin_pct:.2f}%")] for r in top10_df.sort_values("rank_id").itertuples()],
                 page_size=10,
             )
+        else:
+            st.info("Chưa có dữ liệu bảng Top 10 sản phẩm.")
 
 
 # =============================================================================
@@ -706,12 +779,16 @@ def render_batch(t: Dict[str, pd.DataFrame]) -> None:
 # =============================================================================
 def regenerate_clickstream() -> None:
     db = get_db_client()
+    if db.is_postgres:
+        st.session_state["_toast"] = (
+            "Đang kết nối PostgreSQL cụm Docker — nút mô phỏng cục bộ bị khóa để tránh ghi đè luồng Spark Streaming thật."
+        )
+        return
     gen = ClickstreamEventGenerator(seed=int(pd.Timestamp.now().timestamp()) % 10000)
     events = gen.generate_batch(count=1800, step_ms=100, inject_edge_cases=True)
     proc = ClickstreamStreamProcessor(db_client=db)
     proc.process_clickstream_events_windowed(events)
-    if not proc.last_quarantine_df.empty:
-        db.write_dataframe(proc.last_quarantine_df, "quarantine_records", if_exists="append")
+    db.replace_rows_by_column(proc.last_quarantine_df, "quarantine_records", "source_layer", "speed_streaming")
     load_serving_tables.clear()
     st.session_state["_toast"] = "Đã cập nhật cửa sổ trượt 1m/10s từ luồng clickstream mới (kèm dữ liệu biên)."
 
@@ -747,7 +824,7 @@ def sliding_window_svg(overlap: int) -> str:
     )
 
 
-def render_streaming(t: Dict[str, pd.DataFrame]) -> None:
+def render_streaming(t: Dict[str, pd.DataFrame], db: ServingDatabaseClient) -> None:
     stream_df, stream_cat_df = t["streaming_window_metrics"], t["streaming_category_metrics"]
     overlap = window_overlap()
 
@@ -759,7 +836,8 @@ def render_streaming(t: Dict[str, pd.DataFrame]) -> None:
     if not sw.empty:
         last_end = pd.to_datetime(sw["window_end"]).max()
         now_utc = pd.Timestamp.now(tz="UTC").tz_localize(None)
-        if (now_utc - last_end) <= pd.Timedelta(minutes=3):
+        delta = now_utc - last_end
+        if pd.Timedelta(0) <= delta <= pd.Timedelta(minutes=3):
             badge = '<span class="badge is-live"><span class="dot"></span>Live</span>'
         else:
             badge = f'<span class="badge snap">{ui.icon("clock", 13)}Ảnh chụp · cửa sổ cuối {last_end:%H:%M:%S} UTC</span>'
@@ -775,9 +853,19 @@ def render_streaming(t: Dict[str, pd.DataFrame]) -> None:
     with h2:
         st.write("")
         st.write("")
-        st.button("Sinh luồng clickstream mới", type="primary", use_container_width=True,
-                  on_click=regenerate_clickstream, key="gen_stream",
-                  help="Sinh 1.800 sự kiện mới và tính lại cửa sổ trượt ở tầng Speed")
+        st.button(
+            "Sinh luồng clickstream mới",
+            type="primary",
+            disabled=db.is_postgres,
+            on_click=regenerate_clickstream,
+            key="gen_stream",
+            help=(
+                "Vô hiệu hóa khi kết nối PostgreSQL cụm Docker để bảo toàn luồng Spark Structured Streaming thật"
+                if db.is_postgres
+                else "Sinh 1.800 sự kiện mới và tính lại cửa sổ trượt ở tầng Speed (chế độ SQLite cục bộ)"
+            ),
+            **_stretch_kwargs(st.button),
+        )
 
     if sw.empty:
         st.info("Chưa có cửa sổ trượt nào trong tầng Serving. Bấm “Sinh luồng clickstream mới” để tạo dữ liệu.")
@@ -872,13 +960,15 @@ def render_streaming(t: Dict[str, pd.DataFrame]) -> None:
             order = ce.groupby("category")["event_count"].sum().sort_values().index.tolist()
             fig = go.Figure()
             for et in ["view", "cart", "remove_from_cart", "purchase"]:
-                sub = ce[ce["event_type"] == et].set_index("category").reindex(order).fillna(0)
-                fig.add_bar(y=[pretty_category(c) for c in order], x=sub["event_count"], orientation="h",
+                sub_counts = ce[ce["event_type"] == et].set_index("category")["event_count"].reindex(order, fill_value=0)
+                fig.add_bar(y=[pretty_category(c) for c in order], x=sub_counts, orientation="h",
                             name=ui.EVENT_LABELS[et], marker_color=ui.EVENT_COLORS[et],
                             hovertemplate="%{x:,}<extra>" + ui.EVENT_LABELS[et] + "</extra>")
             fig.update_layout(barmode="stack", hovermode="y unified", bargap=0.3)
             fig.update_yaxes(showline=False)
             chart(fig, 380)
+        else:
+            st.info("Chưa có dữ liệu phân bố sự kiện theo danh mục (`streaming_category_metrics`).")
     with c4, panel():
         html(ui.card_head("Cửa sổ trượt hoạt động thế nào",
                           f"Cửa sổ dài {vi_duration(STREAMING_CONFIG.window_duration)}, mở mới mỗi "
@@ -949,16 +1039,25 @@ def ranked(values: pd.Series) -> tuple[list[str], float]:
     """Labels tied with the minimum (within TIE_PCT) and the gap to the next value in %."""
     v = values.sort_values()
     best = float(v.iloc[0])
-    tied = [k for k, x in v.items() if best == 0 or (float(x) - best) * 100 / best < TIE_PCT]
+    tied = [
+        k for k, x in v.items()
+        if (float(x) == 0.0 if best == 0.0 else (float(x) - best) * 100.0 / best < TIE_PCT)
+    ]
     rest = v.drop(tied)
-    gap = (float(rest.iloc[0]) - best) * 100 / best if len(rest) and best else 0.0
+    gap = (float(rest.iloc[0]) - best) * 100.0 / best if len(rest) and best else 0.0
     return tied, gap
 
 
 def benchmark_metric_chart(bd: pd.DataFrame, col: str, unit: str, fmt: str, title_y: str) -> go.Figure:
     fig = go.Figure()
     qmin = bd.groupby("query_id")[col].transform("min")
-    winners = (bd[col] - qmin) * 100 / qmin.where(qmin > 0, 1) < TIE_PCT  # every bar within the tie threshold
+    winners = pd.Series(
+        [
+            float(x) == 0.0 if float(m) == 0.0 else (float(x) - float(m)) * 100.0 / float(m) < TIE_PCT
+            for x, m in zip(bd[col], qmin)
+        ],
+        index=bd.index,
+    )
     for arch in ARCH_ORDER:
         sub = bd[bd["arch"] == arch]
         is_best = winners.loc[sub.index].to_numpy()
@@ -1045,9 +1144,15 @@ def render_benchmark(t: Dict[str, pd.DataFrame]) -> None:
             if bool(pt_row["partition_pruning_active"]):
                 parts.append(f"Lọc theo year/month kích hoạt <b>partition pruning</b>: bản phân vùng đọc {pt_mb:.2f} MB "
                              f"so với {pq_mb:.2f} MB của Parquet không phân vùng.")
-            else:
+            elif pt_mb > pq_mb + 0.005:
                 parts.append(f"Không lọc theo year/month nên không có pruning; bản phân vùng đọc {pt_mb:.2f} MB, "
-                             f"{'nhiều' if pt_mb > pq_mb else 'ít'} hơn Parquet ({pq_mb:.2f} MB) vì phải mở nhiều tệp nhỏ.")
+                             f"nhiều hơn Parquet không phân vùng ({pq_mb:.2f} MB) do chi phí footer/metadata của nhiều tệp tháng.")
+            elif pt_mb < pq_mb - 0.005:
+                parts.append(f"Không lọc theo year/month nên không có pruning; bản phân vùng vẫn đọc ít hơn ({pt_mb:.2f} MB "
+                             f"so với {pq_mb:.2f} MB) vì ranh giới Row Group theo từng tháng gọn hơn giúp Predicate Pushdown bỏ qua thêm Row Group.")
+            else:
+                parts.append(f"Không lọc theo year/month nên không có pruning; cả hai mô hình đọc lượng dữ liệu tương đương "
+                             f"({pt_mb:.2f} MB vs {pq_mb:.2f} MB) nhờ kích thước Row Group đồng nhất.")
         verdict = (f"{tied[0]} nhanh nhất, hơn mô hình kế tiếp {gap:.0f}%." if len(tied) == 1
                    else f"{' và '.join(tied)} ngang nhau (chênh dưới {TIE_PCT:g}%).")
         reasons.append(f"<div class='spec' style='display:block'><b style='text-align:left'>{ui.esc(query_short(qid))} · {verdict}</b>"
@@ -1066,7 +1171,7 @@ def render_benchmark(t: Dict[str, pd.DataFrame]) -> None:
             fig.add_scatter(x=x, y=rg["avg_query_time_sec"], name="Truy vấn TB (s)", mode="lines+markers",
                             line=dict(color=ui.PRIMARY, width=2.6), marker=dict(size=8, color="#fff", line=dict(color=ui.PRIMARY, width=2)),
                             customdata=rg[["storage_size_mb", "scan_volume_mb"]],
-                            hovertemplate="%{y:.4f}s<br>Dung lượng %{customdata[0]:.2f} MB · quét ~%{customdata[1]:.2f} MB<extra>Truy vấn</extra>",
+                            hovertemplate="%{y:.4f}s<br>Dung lượng %{customdata[0]:.2f} MB · quét %{customdata[1]:.2f} MB (metadata)<extra>Truy vấn</extra>",
                             secondary_y=False)
             fig.update_layout(hovermode="x unified")
             fig.update_yaxes(title_text="Truy vấn TB (s)", secondary_y=False)
@@ -1080,6 +1185,8 @@ def render_benchmark(t: Dict[str, pd.DataFrame]) -> None:
                 f"{lead} ({rg['avg_query_time_sec'].min():.4f}s); chậm nhất là <b>{int(slowest['row_group_size_mb'])} MB</b> "
                 f"({slowest['avg_query_time_sec']:.4f}s). Lưu ý: backend ánh xạ mỗi mức MB sang số dòng mỗi row group."
             ))
+        else:
+            st.info("Chưa có dữ liệu thực nghiệm kích thước Row Group (`rowgroup_experiments`).")
     with c5, panel():
         html(ui.card_head("Vì sao có khác biệt", "Giải thích từ cờ pushdown/pruning và số liệu đo được.", "info"))
         html(f'<div style="padding:0 8px 10px">{"".join(reasons)}</div>')
@@ -1107,7 +1214,7 @@ def render_benchmark(t: Dict[str, pd.DataFrame]) -> None:
             data_table(
                 [{"label": "Row group", "align": "right", "hl": True}, {"label": "Ghi", "align": "right"},
                  {"label": "Dung lượng", "align": "right"}, {"label": "Truy vấn TB", "align": "right"},
-                 {"label": "Quét (ước lượng)", "align": "right"}, {"label": "RAM", "align": "right"}, {"label": "Căn chỉnh HDFS"}],
+                 {"label": "Quét (metadata)", "align": "right"}, {"label": "RAM", "align": "right"}, {"label": "Căn chỉnh HDFS"}],
                 [[(r.row_group_size_mb, f"{int(r.row_group_size_mb)} MB"), (r.write_time_sec, f"{r.write_time_sec:.3f}s"),
                   (r.storage_size_mb, f"{r.storage_size_mb:.2f} MB"), (r.avg_query_time_sec, f"{r.avg_query_time_sec:.4f}s"),
                   (r.scan_volume_mb, f"{r.scan_volume_mb:.3f} MB"), (r.memory_peak_mb, f"{r.memory_peak_mb:,.0f} MB"),
@@ -1143,7 +1250,11 @@ def render_dashboard() -> None:
         st.toast(st.session_state.pop("_toast"))
 
     t = load_serving_tables()
-    if t["batch_revenue_summary"].empty or t["benchmark_results"].empty:
+    if (
+        t["batch_revenue_summary"].empty
+        and t["streaming_window_metrics"].empty
+        and t["benchmark_results"].empty
+    ):
         st.warning(
             "Chưa có dữ liệu tổng hợp trong tầng Serving. Hãy chạy script `python scripts/run_local_demo.py` "
             "hoặc khởi động cụm Docker Compose để nạp dữ liệu thực nghiệm."
@@ -1155,7 +1266,7 @@ def render_dashboard() -> None:
     elif view == "batch":
         render_batch(t)
     elif view == "streaming":
-        render_streaming(t)
+        render_streaming(t, db)
     else:
         render_benchmark(t)
 

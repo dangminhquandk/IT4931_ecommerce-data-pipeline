@@ -54,7 +54,10 @@ class BatchProcessor:
 
         try:
             tx_df = spark.read.parquet(self.hdfs_config.partitioned_transactions_path)
-            prod_df = spark.read.parquet(self.hdfs_config.refined_products_parquet_path)
+            # Deduplicate products_catalog on Product_ID to prevent join fanout
+            prod_df = spark.read.parquet(
+                self.hdfs_config.refined_products_parquet_path
+            ).dropDuplicates(["Product_ID"])
 
             tx_df.createOrReplaceTempView("transactions")
             prod_df.createOrReplaceTempView("products_catalog")
@@ -77,7 +80,8 @@ class BatchProcessor:
             """
             rev_pdf = spark.sql(rev_sql).toPandas()
 
-            # 2. Top 10 Best-Selling Products (LEFT JOIN keeps orphan Product_IDs for revenue auditability)
+            # 2. Top 10 Best-Selling Products (LEFT JOIN keeps orphan Product_IDs;
+            # revenue-weighted gross margin SUM(Price - Base_Cost) / NULLIF(SUM(Price), 0.0) * 100.0)
             top10_sql = """
                 SELECT
                     t.Product_ID AS product_id,
@@ -87,7 +91,15 @@ class BatchProcessor:
                     COUNT(t.Order_ID) AS total_units_sold,
                     ROUND(SUM(t.Price), 2) AS total_revenue,
                     ROUND(AVG(t.Price), 2) AS avg_price,
-                    COALESCE(ROUND(AVG((t.Price - p.Base_Cost) / NULLIF(t.Price, 0.0) * 100.0), 2), 0.0) AS profit_margin_pct
+                    COALESCE(
+                        ROUND(
+                            SUM(CASE WHEN p.Base_Cost IS NOT NULL THEN (t.Price - p.Base_Cost) ELSE NULL END)
+                            / NULLIF(SUM(CASE WHEN p.Base_Cost IS NOT NULL THEN t.Price ELSE NULL END), 0.0)
+                            * 100.0,
+                            2
+                        ),
+                        0.0
+                    ) AS profit_margin_pct
                 FROM transactions t
                 LEFT JOIN products_catalog p ON t.Product_ID = p.Product_ID
                 WHERE t.Order_Status = 'Completed'
@@ -116,9 +128,10 @@ class BatchProcessor:
                 status_pdf["percentage"] = pd.Series(dtype="float64")
             status_pdf = status_pdf[["order_status", "order_count", "percentage", "total_value"]]
 
-            # 4. Spark MLlib K-Means RFM Customer Segmentation (with empty & small-k guards)
+            # 4. Spark MLlib K-Means RFM Customer Segmentation (with empty & k<=1 guards)
             max_date_row = spark.sql(
-                "SELECT MAX(TO_TIMESTAMP(Timestamp)) AS max_ts FROM transactions WHERE Order_Status = 'Completed'"
+                "SELECT MAX(TO_TIMESTAMP(REGEXP_REPLACE(TRIM(Timestamp), '\\\\s+UTC$', ''))) AS max_ts "
+                "FROM transactions WHERE Order_Status = 'Completed'"
             ).collect()[0]
             ref_ts = max_date_row["max_ts"]
 
@@ -136,7 +149,10 @@ class BatchProcessor:
             else:
                 rfm_df = (
                     tx_df.filter(F.col("Order_Status") == "Completed")
-                    .withColumn("order_ts", F.to_timestamp("Timestamp"))
+                    .withColumn(
+                        "order_ts",
+                        F.to_timestamp(F.regexp_replace(F.trim(F.col("Timestamp")), r"\s+UTC$", "")),
+                    )
                     .filter(F.col("order_ts").isNotNull())
                     .groupBy("Customer_ID")
                     .agg(
@@ -148,33 +164,8 @@ class BatchProcessor:
                 rfm_count = rfm_df.count()
                 if rfm_count == 0:
                     seg_pdf = pd.DataFrame(columns=seg_cols)
-                else:
-                    assembler = VectorAssembler(
-                        inputCols=["recency", "frequency", "monetary"],
-                        outputCol="raw_features",
-                        handleInvalid="skip",
-                    )
-                    scaler = StandardScaler(
-                        inputCol="raw_features",
-                        outputCol="features",
-                        withStd=True,
-                        withMean=True,
-                    )
-                    rfm_assembled = assembler.transform(rfm_df)
-                    scaler_model = scaler.fit(rfm_assembled)
-                    rfm_scaled = scaler_model.transform(rfm_assembled)
-
-                    k_clusters = min(4, rfm_count)
-                    kmeans = KMeans(
-                        featuresCol="features",
-                        predictionCol="prediction",
-                        k=k_clusters,
-                        seed=42,
-                        maxIter=20,
-                    )
-                    km_model = kmeans.fit(rfm_scaled)
-                    clustered = km_model.transform(rfm_scaled)
-
+                elif rfm_count == 1:
+                    clustered = rfm_df.withColumn("prediction", F.lit(0))
                     seg_pdf = (
                         clustered.groupBy("prediction")
                         .agg(
@@ -187,6 +178,63 @@ class BatchProcessor:
                         .toPandas()
                     )
                     seg_pdf = self._label_rfm_segments(seg_pdf)
+                else:
+                    assembler = VectorAssembler(
+                        inputCols=["recency", "frequency", "monetary"],
+                        outputCol="raw_features",
+                        handleInvalid="skip",
+                    )
+                    rfm_assembled = assembler.transform(rfm_df)
+                    assembled_count = rfm_assembled.count()
+                    if assembled_count == 0:
+                        seg_pdf = pd.DataFrame(columns=seg_cols)
+                    elif assembled_count == 1:
+                        clustered = rfm_assembled.withColumn("prediction", F.lit(0))
+                        seg_pdf = (
+                            clustered.groupBy("prediction")
+                            .agg(
+                                F.count("Customer_ID").alias("customer_count"),
+                                F.round(F.avg("recency"), 2).alias("avg_recency_days"),
+                                F.round(F.avg("frequency"), 2).alias("avg_frequency_orders"),
+                                F.round(F.avg("monetary"), 2).alias("avg_monetary_spend"),
+                                F.sum("monetary").alias("total_seg_revenue"),
+                            )
+                            .toPandas()
+                        )
+                        seg_pdf = self._label_rfm_segments(seg_pdf)
+                    else:
+                        scaler = StandardScaler(
+                            inputCol="raw_features",
+                            outputCol="features",
+                            withStd=True,
+                            withMean=True,
+                        )
+                        scaler_model = scaler.fit(rfm_assembled)
+                        rfm_scaled = scaler_model.transform(rfm_assembled)
+
+                        k_clusters = min(4, assembled_count)
+                        kmeans = KMeans(
+                            featuresCol="features",
+                            predictionCol="prediction",
+                            k=k_clusters,
+                            seed=42,
+                            maxIter=20,
+                        )
+                        km_model = kmeans.fit(rfm_scaled)
+                        clustered = km_model.transform(rfm_scaled)
+
+                        seg_pdf = (
+                            clustered.groupBy("prediction")
+                            .agg(
+                                F.count("Customer_ID").alias("customer_count"),
+                                F.round(F.avg("recency"), 2).alias("avg_recency_days"),
+                                F.round(F.avg("frequency"), 2).alias("avg_frequency_orders"),
+                                F.round(F.avg("monetary"), 2).alias("avg_monetary_spend"),
+                                F.sum("monetary").alias("total_seg_revenue"),
+                            )
+                            .toPandas()
+                        )
+                        seg_pdf = self._label_rfm_segments(seg_pdf)
 
             views = {
                 "batch_revenue_summary": rev_pdf,
@@ -258,7 +306,10 @@ class BatchProcessor:
         logger.info("Computing Batch Views over %d cleaned transactions...", len(clean_tx_df))
         df = clean_tx_df.copy()
         if "year" not in df.columns or "month" not in df.columns:
-            ts = pd.to_datetime(df["Timestamp"], errors="coerce")
+            ts_str = (
+                df["Timestamp"].astype(str).str.replace(r"\s+UTC$", "", regex=True).str.strip()
+            )
+            ts = pd.to_datetime(ts_str.where(df["Timestamp"].notna(), None), errors="coerce")
             df = df.loc[ts.notna()].copy()
             df["year"] = ts.loc[ts.notna()].dt.year.astype("int32")
             df["month"] = ts.loc[ts.notna()].dt.month.astype("int32")
@@ -308,11 +359,15 @@ class BatchProcessor:
             top10_merged["Product_Name"] = top10_merged["Product_Name"].fillna(top10_merged["Product_ID"])
             top10_merged["Brand"] = top10_merged["Brand"].fillna("Unknown")
 
-            has_cost = top10_merged["Base_Cost"].notna() & (top10_merged["avg_price"] > 0)
+            # Revenue-weighted gross margin: SUM(Price - Base_Cost) / NULLIF(SUM(Price), 0.0) * 100.0
+            has_cost = top10_merged["Base_Cost"].notna() & (top10_merged["total_revenue"] > 0)
+            gross_profit = top10_merged["total_revenue"] - (
+                top10_merged["total_units_sold"] * top10_merged["Base_Cost"]
+            )
             margin = np.where(
                 has_cost,
-                (top10_merged["avg_price"] - top10_merged["Base_Cost"])
-                / np.where(top10_merged["avg_price"] > 0, top10_merged["avg_price"], 1.0)
+                gross_profit
+                / np.where(top10_merged["total_revenue"] > 0, top10_merged["total_revenue"], 1.0)
                 * 100.0,
                 0.0,
             )
@@ -346,7 +401,16 @@ class BatchProcessor:
         if completed_df.empty:
             seg_pdf = pd.DataFrame(columns=seg_cols)
         else:
-            ts_series = pd.to_datetime(completed_df["Timestamp"], errors="coerce")
+            rfm_ts_str = (
+                completed_df["Timestamp"]
+                .astype(str)
+                .str.replace(r"\s+UTC$", "", regex=True)
+                .str.strip()
+            )
+            ts_series = pd.to_datetime(
+                rfm_ts_str.where(completed_df["Timestamp"].notna(), None),
+                errors="coerce",
+            )
             valid_rfm_mask = ts_series.notna()
             completed_valid = completed_df.loc[valid_rfm_mask]
             ts_valid = ts_series.loc[valid_rfm_mask]

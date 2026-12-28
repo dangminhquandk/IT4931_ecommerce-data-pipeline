@@ -140,7 +140,16 @@ class DatabaseConfig:
 
     @property
     def sqlalchemy_postgres_url(self) -> str:
-        return f"postgresql+psycopg2://{self.user}:{self.password}@{self.host}:{self.port}/{self.database}"
+        from sqlalchemy.engine import URL
+
+        return URL.create(
+            "postgresql+psycopg2",
+            username=self.user,
+            password=self.password,
+            host=self.host,
+            port=self.port,
+            database=self.database,
+        ).render_as_string(hide_password=False)
 
     @property
     def sqlalchemy_sqlite_url(self) -> str:

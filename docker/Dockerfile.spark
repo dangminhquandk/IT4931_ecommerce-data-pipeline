@@ -1,4 +1,4 @@
-FROM bitnami/spark:3.5.1
+FROM bitnamilegacy/spark:3.5.1-debian-12-r7
 
 USER root
 WORKDIR /app
@@ -12,11 +12,20 @@ RUN pip install --no-cache-dir \
     numpy==1.26.4 \
     psutil==5.9.8
 
-# Download Kafka & PostgreSQL JDBC jars for Spark Structured Streaming & Batch Serving
-RUN curl -sL https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.3/postgresql-42.7.3.jar \
-    -o /opt/bitnami/spark/jars/postgresql-42.7.3.jar
+# Pre-bake PostgreSQL JDBC & Spark 3.5.1 Kafka Structured Streaming connector JARs
+RUN curl -fsSL https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.3/postgresql-42.7.3.jar \
+        -o /opt/bitnami/spark/jars/postgresql-42.7.3.jar && \
+    curl -fsSL https://repo1.maven.org/maven2/org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.1/spark-sql-kafka-0-10_2.12-3.5.1.jar \
+        -o /opt/bitnami/spark/jars/spark-sql-kafka-0-10_2.12-3.5.1.jar && \
+    curl -fsSL https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar \
+        -o /opt/bitnami/spark/jars/kafka-clients-3.4.1.jar && \
+    curl -fsSL https://repo1.maven.org/maven2/org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.1/spark-token-provider-kafka-0-10_2.12-3.5.1.jar \
+        -o /opt/bitnami/spark/jars/spark-token-provider-kafka-0-10_2.12-3.5.1.jar && \
+    curl -fsSL https://repo1.maven.org/maven2/org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar \
+        -o /opt/bitnami/spark/jars/commons-pool2-2.11.1.jar
 
 COPY src /app/src
+COPY sql /app/sql
 COPY scripts /app/scripts
 
 ENV PYTHONPATH=/app

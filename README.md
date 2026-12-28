@@ -62,8 +62,8 @@ flowchart TD
 
     CSV --> RAW
     GEN --> KAFKA
-    KAFKA --> RAW
     KAFKA --> SPEED
+    SPEED -.->|"archive Parquet\n(year/month/event_type)"| PART
     PART --> BATCH
     BATCH --> PG
     SPEED --> PG
@@ -75,10 +75,13 @@ flowchart TD
 
 ```text
 IT4931_ecommerce-data-pipeline/
+├── .dockerignore                  # Loại trừ dữ liệu nặng (>5GB), .venv, .git khỏi Docker build context
+├── .streamlit/
+│   └── config.toml                # Cấu hình theme sáng Liquid Glass cho Streamlit Dashboard
 ├── docker/
 │   ├── Dockerfile.generator       # Container cho Python Clickstream Event Generator
-│   ├── Dockerfile.spark           # Container cho Apache Spark Master/Worker + JDBC/Kafka drivers
-│   └── Dockerfile.dashboard       # Container cho Streamlit Visualization Dashboard
+│   ├── Dockerfile.spark           # Container cho Apache Spark 3.5.1 (bitnamilegacy) + Kafka & JDBC JARs
+│   └── Dockerfile.dashboard       # Container cho Streamlit Dashboard (kèm pyarrow, psutil, sql/)
 ├── docs/
 │   ├── BAO_CAO_CHI_TIET_DU_AN_IT4931.md # Báo cáo tổng hợp chi tiết: Lý thuyết, Công cụ, Code & Luồng hoạt động
 │   ├── ARCHITECTURE_AND_THEORY.md       # Chuyên khảo lý thuyết IT4931 (HDFS, Parquet, Kafka, Spark, Lambda)
@@ -87,31 +90,35 @@ IT4931_ecommerce-data-pipeline/
 │   └── IT4931_Ecommerce_Analysis_and_Benchmark.ipynb # Notebook phân tích, MLlib RFM & Benchmark
 ├── scripts/
 │   ├── run_local_demo.py          # Orchestrator chạy toàn bộ pipeline >1M bản ghi & Benchmark
-│   └── submit_spark_jobs.sh       # Script nạp HDFS và submit Spark Batch & Streaming trong Docker
+│   └── submit_spark_jobs.sh       # Script nạp HDFS (CSV + Clickstream JSON) và submit Spark Batch & Streaming
 ├── sql/
-│   └── init.sql                   # Schema khởi tạo các bảng PostgreSQL tại tầng Serving
+│   └── init.sql                   # Schema khởi tạo 11 bảng + 1 view (`v_lambda_unified_sales`) trên PostgreSQL
 ├── src/
-│   ├── config.py                  # Cấu hình tập trung HDFS (128MB block), Parquet, Kafka, Spark
+│   ├── config.py                  # Cấu hình tập trung HDFS (128MB block), Parquet, Kafka, Spark, DB URL
 │   ├── ingestion/
-│   │   ├── historical_data_loader.py # Bộ sinh & chuẩn hóa >1M bản ghi giao dịch lịch sử / Kaggle CSV
+│   │   ├── historical_data_loader.py # Bộ sinh & chuẩn hóa >1M bản ghi / Kaggle CSV (+ derived catalog)
 │   │   └── event_generator.py     # Bộ sinh sự kiện Clickstream thời gian thực & Late Data cho Kafka
 │   ├── storage/
 │   │   └── hdfs_storage_manager.py # Quản lý 3 tầng HDFS (Raw -> Refined Parquet/Snappy -> Partitioned)
 │   ├── batch/
-│   │   └── batch_processor.py     # Xử lý Batch bằng Spark SQL (Catalyst/CBO) & Spark MLlib K-Means RFM
+│   │   ├── batch_processor.py     # Xử lý Batch bằng Spark SQL (Catalyst/CBO) & Spark MLlib K-Means RFM
+│   │   └── run_spark_batch_job.py # Entrypoint cho spark-submit batch ETL, analytics, storage & benchmark
 │   ├── streaming/
 │   │   ├── stream_processor.py    # Spark Structured Streaming (Sliding Window 1m/10s & Watermark 10m)
 │   │   └── run_spark_stream_job.py # Entrypoint cho spark-submit streaming job
 │   ├── benchmark/
 │   │   └── sql_benchmark.py       # Thực nghiệm Benchmark SQL đối chứng 3 kiến trúc lưu trữ
 │   ├── serving/
-│   │   └── db_client.py           # Kết nối PostgreSQL với cơ chế tự động fallback SQLite cục bộ
+│   │   └── db_client.py           # Kết nối PostgreSQL với tự động fallback SQLite (WAL + read-only safe)
 │   └── dashboard/
-│       └── app.py                 # Giao diện trực quan hóa Streamlit Dashboard (4 Tabs)
+│       ├── ui.py                  # Hệ thống thiết kế Liquid Glass (CSS, icon, Plotly template, safe table HTML)
+│       └── app.py                 # Giao diện trực quan hóa Streamlit Dashboard (4 Views)
 ├── tests/
-│   └── test_pipeline.py           # Bộ kiểm thử tự động toàn diện (Unit & Integration Tests)
+│   ├── test_pipeline.py           # Kiểm thử tích hợp toàn trình (unittest.TestCase + pytest compatible)
+│   └── test_edge_cases.py         # Bộ kiểm thử hồi quy, ngoại lệ & trường hợp biên (24 tests)
 ├── docker-compose.yml             # Triển khai 9 dịch vụ container theo đúng 5 tầng kiến trúc
 ├── hadoop.env                     # Cấu hình HDFS (dfs.blocksize=128MB, dfs.replication=1)
+├── pyproject.toml                 # Metadata gói Python & lưu ý tương thích Python 3.10–3.11 cho PySpark
 └── requirements.txt               # Danh sách thư viện Python
 ```
 
@@ -141,10 +148,12 @@ IT4931_ecommerce-data-pipeline/
 
 ### Phương Án 2: Chạy Thực Nghiệm & Kiểm Thử Trực Tiếp Trên Máy Cục Bộ (Standalone Mode)
 
-1. Khởi tạo môi trường ảo và cài đặt thư viện:
+1. Khởi tạo môi trường ảo và cài đặt thư viện (khuyến nghị Python 3.10–3.11 nếu dùng `pyspark==3.5.1`; chế độ cục bộ PyArrow/Streamlit chạy tốt trên cả Python 3.12+):
 
    ```bash
-   python -m venv .venv
+   python3 -m venv .venv
+   # macOS / Linux:
+   ./.venv/bin/pip install -r requirements.txt
    # Windows PowerShell:
    .\.venv\Scripts\pip install -r requirements.txt
    ```
@@ -152,17 +161,26 @@ IT4931_ecommerce-data-pipeline/
 2. Chạy toàn bộ đường ống dữ liệu với **1,050,000 bản ghi giao dịch** và thực nghiệm **SQL Benchmark**:
 
    ```bash
-   .\.venv\Scripts\python scripts/run_local_demo.py --rows 1050000 --events 3600
+   # macOS / Linux:
+   ./.venv/bin/python scripts/run_local_demo.py --rows 1050000 --events 3600 --force
+   # Windows PowerShell:
+   .\.venv\Scripts\python scripts/run_local_demo.py --rows 1050000 --events 3600 --force
    ```
 
-3. Chạy bộ kiểm thử tự động (`pytest`):
+3. Chạy bộ kiểm thử tự động (`unittest` — không yêu cầu `pytest` hay `pyspark`):
 
    ```bash
-   .\.venv\Scripts\pytest -v
+   # macOS / Linux:
+   ./.venv/bin/python -m unittest discover -s tests -v
+   # Windows PowerShell:
+   .\.venv\Scripts\python -m unittest discover -s tests -v
    ```
 
 4. Khởi động giao diện **Streamlit Dashboard**:
 
    ```bash
+   # macOS / Linux:
+   ./.venv/bin/streamlit run src/dashboard/app.py
+   # Windows PowerShell:
    .\.venv\Scripts\streamlit run src/dashboard/app.py
    ```

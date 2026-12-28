@@ -16,6 +16,7 @@ Reference:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -191,10 +192,11 @@ def build_spark_session(
     """
     from pyspark.sql import SparkSession
 
-    master_url = os.getenv("SPARK_MASTER_URL", "local[*]")
+    master_url = os.getenv("SPARK_MASTER_URL", "").strip()
     builder = (
         SparkSession.builder.appName(app_name)
-        .master(master_url)
+        # Enforce UTC so F.to_timestamp() on naive UTC strings matches F.current_timestamp()
+        .config("spark.sql.session.timeZone", "UTC")
         # HDFS Configurations (Proposal Section III.1 & Note 3)
         .config("spark.hadoop.dfs.blocksize", str(hdfs_config.block_size_bytes))
         .config("spark.hadoop.dfs.replication", str(hdfs_config.replication_factor))
@@ -218,6 +220,10 @@ def build_spark_session(
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.sql.shuffle.partitions", "12")
     )
+    # Only override Spark master when SPARK_MASTER_URL is explicitly configured;
+    # otherwise respect spark-submit --master (e.g. spark://spark-master-service:7077)
+    if master_url:
+        builder = builder.master(master_url)
 
     if not hdfs_config.use_local_fs:
         builder = builder.config("spark.hadoop.fs.defaultFS", hdfs_config.namenode_uri)
@@ -282,6 +288,17 @@ class HDFSStorageManager:
         raw_df = spark.read.csv(tx_src, header=True, schema=tx_schema)
         prod_df = spark.read.csv(prod_src, header=True, inferSchema=True)
         total_raw = raw_df.count()
+        quarantine_samples: List[Dict[str, Any]] = []
+
+        def _collect_spark_quarantine(bad_df: Any, reason: str, key_col: str) -> None:
+            try:
+                sample_pdf = bad_df.limit(MAX_SAMPLES_PER_REASON).toPandas()
+                if not sample_pdf.empty:
+                    quarantine_samples.extend(
+                        _format_quarantine_samples(sample_pdf, "batch_etl", reason, key_col)
+                    )
+            except Exception as exc:
+                logger.warning("Failed to sample Spark quarantine records for %s: %s", reason, exc)
 
         # 1. Required keys check
         missing_key_cond = (
@@ -292,11 +309,14 @@ class HDFSStorageManager:
             | F.col("Product_ID").isNull()
             | (F.trim(F.col("Product_ID")) == "")
         )
-        missing_key_count = raw_df.filter(missing_key_cond).count()
+        missing_key_df = raw_df.filter(missing_key_cond)
+        missing_key_count = missing_key_df.count()
+        if missing_key_count > 0:
+            _collect_spark_quarantine(missing_key_df, "missing_required_key", "Order_ID")
         keyed_df = raw_df.filter(~missing_key_cond)
         after_keys = total_raw - missing_key_count
 
-        # 2. Timestamp validity & year range check (strips optional ' UTC' suffix)
+        # 2. Timestamp validity & year range check (strips optional ' UTC' suffix and normalizes persisted Timestamp)
         ts_clean_df = keyed_df.withColumn(
             "event_ts",
             F.to_timestamp(
@@ -309,7 +329,10 @@ class HDFSStorageManager:
             | (F.year("event_ts") < MIN_VALID_YEAR)
             | (F.year("event_ts") > MAX_VALID_YEAR)
         )
-        invalid_ts_count = ts_clean_df.filter(invalid_ts_cond).count()
+        invalid_ts_df = ts_clean_df.filter(invalid_ts_cond)
+        invalid_ts_count = invalid_ts_df.count()
+        if invalid_ts_count > 0:
+            _collect_spark_quarantine(invalid_ts_df, "invalid_or_out_of_range_timestamp", "Order_ID")
         valid_ts_df = ts_clean_df.filter(~invalid_ts_cond)
         after_ts = after_keys - invalid_ts_count
 
@@ -320,16 +343,23 @@ class HDFSStorageManager:
             | (F.col("Price") <= 0)
             | (F.col("Price") > MAX_REASONABLE_PRICE)
         )
-        invalid_price_count = valid_ts_df.filter(invalid_price_cond).count()
+        invalid_price_df = valid_ts_df.filter(invalid_price_cond)
+        invalid_price_count = invalid_price_df.count()
+        if invalid_price_count > 0:
+            _collect_spark_quarantine(invalid_price_df, "invalid_or_outlier_price", "Order_ID")
         valid_price_df = valid_ts_df.filter(~invalid_price_cond)
         after_price = after_ts - invalid_price_count
 
-        # 4. Order_Status enum check
+        # 4. Order_Status enum check (trim whitespace to match PyArrow ETL)
+        trimmed_status_df = valid_price_df.withColumn("Order_Status", F.trim(F.col("Order_Status")))
         invalid_status_cond = F.col("Order_Status").isNull() | (
             ~F.col("Order_Status").isin(list(VALID_ORDER_STATUSES))
         )
-        invalid_status_count = valid_price_df.filter(invalid_status_cond).count()
-        valid_status_df = valid_price_df.filter(~invalid_status_cond)
+        invalid_status_df = trimmed_status_df.filter(invalid_status_cond)
+        invalid_status_count = invalid_status_df.count()
+        if invalid_status_count > 0:
+            _collect_spark_quarantine(invalid_status_df, "invalid_order_status", "Order_ID")
+        valid_status_df = trimmed_status_df.filter(~invalid_status_cond)
         after_status = after_price - invalid_status_count
 
         # 5. Catalog-backed Category imputation (fallback to 'uncategorized', never smartphone)
@@ -345,7 +375,14 @@ class HDFSStorageManager:
             valid_status_df["Product_ID"] == prod_cat_lookup["_lookup_prod_id"],
             how="left",
         )
-        orphan_prod_count = joined_df.filter(F.col("_lookup_prod_id").isNull()).count()
+        orphan_df = joined_df.filter(F.col("_lookup_prod_id").isNull())
+        orphan_prod_count = orphan_df.count()
+        if orphan_prod_count > 0:
+            _collect_spark_quarantine(
+                orphan_df.drop("_lookup_prod_id", "_catalog_category"),
+                "orphan_product_id_retained",
+                "Product_ID",
+            )
         imputed_cat_df = joined_df.withColumn(
             "Category",
             F.when(
@@ -363,16 +400,25 @@ class HDFSStorageManager:
             .otherwise(1)
         )
         dedup_win = Window.partitionBy("Order_ID").orderBy(prio_expr.desc(), F.col("event_ts").desc())
-        dedup_df = (
-            imputed_cat_df.withColumn("_rn", F.row_number().over(dedup_win))
-            .filter(F.col("_rn") == 1)
-            .drop("_rn")
-        )
+        ranked_df = imputed_cat_df.withColumn("_rn", F.row_number().over(dedup_win))
+        dup_df = ranked_df.filter(F.col("_rn") > 1).drop("_rn")
+        dedup_df = ranked_df.filter(F.col("_rn") == 1).drop("_rn")
         clean_count = dedup_df.count()
         dup_filtered = max(0, after_status - clean_count)
+        if dup_filtered > 0:
+            _collect_spark_quarantine(dup_df, "duplicate_order_id_superseded", "Order_ID")
 
-        enriched_df = dedup_df.withColumn("year", F.year("event_ts")).withColumn(
-            "month", F.month("event_ts")
+        self.last_quarantine_df = (
+            pd.DataFrame(quarantine_samples[:MAX_QUARANTINE_SAMPLES])
+            if quarantine_samples
+            else pd.DataFrame(columns=["source_layer", "rejection_reason", "record_key", "raw_payload"])
+        )
+
+        # Overwrite persisted Timestamp with normalized 'yyyy-MM-dd HH:mm:ss' (no trailing ' UTC')
+        enriched_df = (
+            dedup_df.withColumn("Timestamp", F.date_format(F.col("event_ts"), "yyyy-MM-dd HH:mm:ss"))
+            .withColumn("year", F.year("event_ts"))
+            .withColumn("month", F.month("event_ts"))
         )
 
         # 2. Refined Data Layer: Unpartitioned Parquet + Snappy (coalesced to prevent small files)
@@ -495,6 +541,170 @@ class HDFSStorageManager:
         ]
         return pd.DataFrame(quality_rows)
 
+    def _hadoop_dir_stats(self, spark: Any, uri: str, suffix: str) -> Tuple[float, int]:
+        """Compute `(total_size_mb, file_count)` for files matching `suffix` via Hadoop FileSystem API."""
+        jvm = spark._jvm
+        hconf = spark._jsc.hadoopConfiguration()
+        hpath = jvm.org.apache.hadoop.fs.Path(uri)
+        fs = hpath.getFileSystem(hconf)
+        if not fs.exists(hpath):
+            return 0.0, 0
+        total_bytes = 0
+        file_count = 0
+        files_iter = fs.listFiles(hpath, True)
+        while files_iter.hasNext():
+            status = files_iter.next()
+            name = str(status.getPath().getName())
+            if name.endswith(suffix):
+                total_bytes += int(status.getLen())
+                file_count += 1
+        return total_bytes / (1024 * 1024), file_count
+
+    def compute_storage_comparison_spark(self, spark: Any) -> pd.DataFrame:
+        """Measure actual 3-layer HDFS storage footprint & compression ratios using Hadoop FileSystem."""
+        raw_size_mb, raw_files = self._hadoop_dir_stats(
+            spark, self.config.raw_transactions_csv_path, ".csv"
+        )
+        unpart_size_mb, unpart_files = self._hadoop_dir_stats(
+            spark, self.config.refined_transactions_unpartitioned_path, ".parquet"
+        )
+        part_size_mb, part_files = self._hadoop_dir_stats(
+            spark, self.config.partitioned_transactions_path, ".parquet"
+        )
+
+        unpart_ratio = round(raw_size_mb / unpart_size_mb, 2) if unpart_size_mb > 0 else 0.0
+        part_ratio = round(raw_size_mb / part_size_mb, 2) if part_size_mb > 0 else 0.0
+
+        return pd.DataFrame(
+            [
+                {
+                    "storage_layer": "1. Raw Data Layer (CSV Baseline)",
+                    "format_name": "CSV (Row-oriented Text)",
+                    "compression_codec": "NONE (Uncompressed)",
+                    "partition_strategy": "Unpartitioned (/data/raw/transactions_csv)",
+                    "total_size_mb": round(raw_size_mb, 2),
+                    "compression_ratio": 1.00,
+                    "file_count": max(1, raw_files),
+                    "avg_file_size_mb": round(raw_size_mb / max(1, raw_files), 2),
+                    "hdfs_block_size_mb": self.config.block_size_bytes // (1024 * 1024),
+                    "notes": "Baseline WORM Master Dataset; requires full row scan on queries.",
+                },
+                {
+                    "storage_layer": "2. Refined Data Layer (Unpartitioned Parquet)",
+                    "format_name": "Apache Parquet (Columnar)",
+                    "compression_codec": "SNAPPY + Dictionary",
+                    "partition_strategy": "Unpartitioned (/data/refined/transactions_parquet_unpartitioned)",
+                    "total_size_mb": round(unpart_size_mb, 2),
+                    "compression_ratio": unpart_ratio,
+                    "file_count": unpart_files,
+                    "avg_file_size_mb": round(unpart_size_mb / max(1, unpart_files), 2),
+                    "hdfs_block_size_mb": self.config.block_size_bytes // (1024 * 1024),
+                    "notes": "Columnar projection + Row Group min/max Predicate Pushdown.",
+                },
+                {
+                    "storage_layer": "3. Partitioned Data Layer (Optimized Parquet)",
+                    "format_name": "Apache Parquet (Columnar)",
+                    "compression_codec": "SNAPPY + Dictionary",
+                    "partition_strategy": "Partitioned by year=/month=/ (/data/partitioned/...)",
+                    "total_size_mb": round(part_size_mb, 2),
+                    "compression_ratio": part_ratio,
+                    "file_count": part_files,
+                    "avg_file_size_mb": round(part_size_mb / max(1, part_files), 2),
+                    "hdfs_block_size_mb": self.config.block_size_bytes // (1024 * 1024),
+                    "notes": "Combines Partition Pruning (year/month) + Predicate Pushdown.",
+                },
+            ]
+        )
+
+    def evaluate_row_group_sizes_spark(self, spark: Any) -> pd.DataFrame:
+        """
+        Evaluate Parquet Row Group sizes (32, 64, 128, 256 MB) directly on Spark/HDFS
+        by writing the refined dataset with varying `parquet.block.size` and timing a selective scan.
+        """
+        from pyspark.sql import functions as F
+
+        expected_cols = [
+            "row_group_size_mb",
+            "write_time_sec",
+            "storage_size_mb",
+            "avg_query_time_sec",
+            "scan_volume_mb",
+            "memory_peak_mb",
+            "hdfs_block_alignment",
+        ]
+        src_df = spark.read.parquet(self.config.refined_transactions_unpartitioned_path)
+        if src_df.limit(1).count() == 0:
+            return pd.DataFrame(columns=expected_cols)
+
+        jvm = spark._jvm
+        hconf = spark._jsc.hadoopConfiguration()
+        exp_root = f"{self.config.root_uri}/refined/_rowgroup_experiments_spark_{uuid.uuid4().hex[:8]}"
+        row_group_targets = [
+            (32, "4 RGs / 128MB block (high metadata overhead)"),
+            (64, "2 RGs / 128MB block (balanced parallel scan)"),
+            (128, "1:1 with 128MB HDFS block (optimal locality)"),
+            (256, "> 128MB block (cross-node split risk)"),
+        ]
+        proc = psutil.Process(os.getpid())
+        results: List[Dict[str, Any]] = []
+
+        try:
+            for rg_mb, alignment_note in row_group_targets:
+                target_uri = f"{exp_root}/rg_{rg_mb}mb"
+                rg_bytes = rg_mb * 1024 * 1024
+                t0 = time.perf_counter()
+                (
+                    src_df.coalesce(1)
+                    .write.mode("overwrite")
+                    .option("compression", self.config.parquet_compression)
+                    .option("parquet.block.size", str(rg_bytes))
+                    .parquet(target_uri)
+                )
+                write_time = time.perf_counter() - t0
+                size_mb, _ = self._hadoop_dir_stats(spark, target_uri, ".parquet")
+
+                # Warm-up + 2 timed selective queries
+                q_fn = lambda: (
+                    spark.read.parquet(target_uri)
+                    .select("Category", "Price", "Order_Status")
+                    .filter((F.col("Price") > 500.0) & (F.col("Order_Status") == "Completed"))
+                    .count()
+                )
+                _ = q_fn()
+                q_times = []
+                for _ in range(2):
+                    qt0 = time.perf_counter()
+                    _ = q_fn()
+                    q_times.append(time.perf_counter() - qt0)
+                avg_q_time = sum(q_times) / len(q_times)
+                mem_mb = proc.memory_info().rss / (1024 * 1024)
+                detail = (
+                    f"{alignment_note} [dataset {size_mb:.1f}MB < {rg_mb}MB]"
+                    if size_mb < rg_mb
+                    else alignment_note
+                )
+                results.append(
+                    {
+                        "row_group_size_mb": rg_mb,
+                        "write_time_sec": round(write_time, 3),
+                        "storage_size_mb": round(size_mb, 2),
+                        "avg_query_time_sec": round(avg_q_time, 4),
+                        "scan_volume_mb": round(size_mb, 3),
+                        "memory_peak_mb": round(mem_mb, 2),
+                        "hdfs_block_alignment": detail[:110],
+                    }
+                )
+        finally:
+            try:
+                root_path = jvm.org.apache.hadoop.fs.Path(exp_root)
+                fs = root_path.getFileSystem(hconf)
+                if fs.exists(root_path):
+                    fs.delete(root_path, True)
+            except Exception as exc:
+                logger.warning("Cleanup of Spark rowgroup experiment dir failed: %s", exc)
+
+        return pd.DataFrame(results, columns=expected_cols)
+
     # -------------------------------------------------------------------------
     # PyArrow Columnar Implementation (Fast Local & Standalone Execution)
     # -------------------------------------------------------------------------
@@ -514,8 +724,11 @@ class HDFSStorageManager:
         Returns `(clean_transactions_df, data_quality_report_df, storage_comparison_df)`.
         """
         logger.info("Reading raw CSV transactions from %s...", raw_tx_csv_path)
-        raw_df = pd.read_csv(raw_tx_csv_path)
-        prod_df = pd.read_csv(raw_prod_csv_path)
+        raw_df = pd.read_csv(
+            raw_tx_csv_path,
+            dtype={"Order_ID": str, "Customer_ID": str, "Product_ID": str},
+        )
+        prod_df = pd.read_csv(raw_prod_csv_path, dtype={"Product_ID": str})
         total_raw = len(raw_df)
         quarantine_samples: List[Dict[str, Any]] = []
 
@@ -633,6 +846,8 @@ class HDFSStorageManager:
 
         clean_count = len(clean_df)
         if not clean_df.empty:
+            # Overwrite persisted Timestamp with normalized 'YYYY-MM-DD HH:MM:SS' (no trailing ' UTC')
+            clean_df["Timestamp"] = clean_df["event_ts"].dt.strftime("%Y-%m-%d %H:%M:%S")
             clean_df["year"] = clean_df["event_ts"].dt.year.astype("int32")
             clean_df["month"] = clean_df["event_ts"].dt.month.astype("int32")
             # Sort by Category & Price within year/month so Parquet Row Group min/max statistics
@@ -682,6 +897,9 @@ class HDFSStorageManager:
         out_df = clean_df[tx_out_cols].copy()
         table = pa.Table.from_pandas(out_df, schema=tx_arrow_schema, preserve_index=False)
 
+        # Align Parquet Row Group size (100,000 rows) across Unpartitioned and Partitioned outputs
+        # so Q2 Predicate Pushdown benchmark is apples-to-apples (not confounded by 250k vs 32k RGs).
+        aligned_rg_rows = 100_000
         tmp_unpart = unpart_file.with_name(f".{unpart_file.name}.tmp_{uuid.uuid4().hex[:8]}")
         pq.write_table(
             table,
@@ -689,7 +907,7 @@ class HDFSStorageManager:
             compression="snappy",
             use_dictionary=True,
             data_page_size=self.config.parquet_page_size_bytes,
-            row_group_size=250_000,
+            row_group_size=aligned_rg_rows,
             write_statistics=True,
         )
         tmp_unpart.replace(unpart_file)
@@ -722,6 +940,8 @@ class HDFSStorageManager:
                     compression="snappy",
                     use_dictionary=True,
                     write_statistics=True,
+                    min_rows_per_group=aligned_rg_rows,
+                    max_rows_per_group=aligned_rg_rows,
                 )
             _atomic_replace_directory(staging_tx_dir, part_tx_dir)
         except Exception:
@@ -729,12 +949,40 @@ class HDFSStorageManager:
             raise
 
         # 4. Write Partitioned Clickstream Parquet atomically (year=/month=/event_type=/)
+        # Parse JSONL line-by-line so 1 corrupt line is quarantined without dropping the entire file.
         if raw_click_json_path and raw_click_json_path.exists():
-            try:
-                click_df = pd.read_json(raw_click_json_path, lines=True)
-            except ValueError as exc:
-                logger.warning("Failed to parse clickstream JSON %s: %s", raw_click_json_path, exc)
-                click_df = pd.DataFrame()
+            valid_json_records: List[Dict[str, Any]] = []
+            malformed_json_count = 0
+            with raw_click_json_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        parsed_obj = json.loads(stripped)
+                        if isinstance(parsed_obj, dict):
+                            valid_json_records.append(parsed_obj)
+                        else:
+                            raise ValueError("JSON line is not an object")
+                    except (json.JSONDecodeError, ValueError):
+                        malformed_json_count += 1
+                        if malformed_json_count <= MAX_SAMPLES_PER_REASON:
+                            quarantine_samples.append(
+                                {
+                                    "source_layer": "clickstream_etl",
+                                    "rejection_reason": "malformed_json_line",
+                                    "record_key": f"line_{line_no}"[:128],
+                                    "raw_payload": stripped[:1000],
+                                }
+                            )
+            if malformed_json_count > 0:
+                logger.warning(
+                    "Quarantined %d malformed JSON lines from %s (retained %d valid records).",
+                    malformed_json_count,
+                    raw_click_json_path,
+                    len(valid_json_records),
+                )
+            click_df = pd.DataFrame(valid_json_records) if valid_json_records else pd.DataFrame()
             if not click_df.empty and {"timestamp", "event_type"}.issubset(click_df.columns):
                 click_ts_str = (
                     click_df["timestamp"].astype(str).str.replace(r"\s+UTC$", "", regex=True).str.strip()
@@ -875,7 +1123,7 @@ class HDFSStorageManager:
                     "compression_codec": "SNAPPY + Dictionary",
                     "partition_strategy": "Unpartitioned (/data/refined/transactions_parquet_unpartitioned)",
                     "total_size_mb": round(unpart_size_mb, 2),
-                    "compression_ratio": round(raw_size_mb / max(0.01, unpart_size_mb), 2),
+                    "compression_ratio": round(raw_size_mb / unpart_size_mb, 2) if unpart_size_mb > 0 else 0.0,
                     "file_count": len(unpart_files),
                     "avg_file_size_mb": round(unpart_size_mb / max(1, len(unpart_files)), 2),
                     "hdfs_block_size_mb": 128,
@@ -887,7 +1135,7 @@ class HDFSStorageManager:
                     "compression_codec": "SNAPPY + Dictionary",
                     "partition_strategy": "Partitioned by year=/month=/ (/data/partitioned/...)",
                     "total_size_mb": round(part_size_mb, 2),
-                    "compression_ratio": round(raw_size_mb / max(0.01, part_size_mb), 2),
+                    "compression_ratio": round(raw_size_mb / part_size_mb, 2) if part_size_mb > 0 else 0.0,
                     "file_count": len(part_files),
                     "avg_file_size_mb": round(part_size_mb / max(1, len(part_files)), 2),
                     "hdfs_block_size_mb": 128,
@@ -931,10 +1179,10 @@ class HDFSStorageManager:
         # Estimate uncompressed bytes per row to size row groups sensibly across dataset scales
         bytes_per_row = max(1.0, arrow_table.nbytes / max(1, total_rows))
         row_group_targets = [
-            (32, "4 Row Groups per 128MB HDFS Block (High metadata overhead)"),
-            (64, "2 Row Groups per 128MB HDFS Block (Balanced parallel scan)"),
-            (128, "1:1 Aligned with 128MB HDFS Block (Optimal I/O locality)"),
-            (256, "Exceeds 128MB HDFS Block (Risk of cross-node network block split)"),
+            (32, "4 RGs / 128MB block (high metadata overhead)"),
+            (64, "2 RGs / 128MB block (balanced parallel scan)"),
+            (128, "1:1 with 128MB HDFS block (optimal locality)"),
+            (256, "> 128MB block (cross-node split risk)"),
         ]
 
         results: List[Dict[str, Any]] = []
@@ -976,11 +1224,11 @@ class HDFSStorageManager:
 
                 if size_mb < rg_mb:
                     detail_note = (
-                        f"{alignment_note} [dataset {size_mb:.1f}MB < {rg_mb}MB; "
-                        f"actual {rgs_scanned}/{rgs_total} RGs scanned]"
+                        f"{alignment_note} [{size_mb:.1f}MB < {rg_mb}MB; {rgs_scanned}/{rgs_total} RGs]"
                     )
                 else:
-                    detail_note = f"{alignment_note} [actual {rgs_scanned}/{rgs_total} RGs scanned]"
+                    detail_note = f"{alignment_note} [{rgs_scanned}/{rgs_total} RGs scanned]"
+                detail_note = detail_note[:110]
 
                 results.append(
                     {

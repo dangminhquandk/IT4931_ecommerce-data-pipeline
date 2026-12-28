@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -221,7 +221,9 @@ def generate_historical_transactions(
             prices[price_idx[zero_cut:nan_cut]] = np.nan
 
         # Duplicate Order_ID while keeping distinct Timestamp & Order_Status to test deterministic dedup
-        order_ids[dup_idx] = order_ids[np.maximum(0, dup_idx - 1)]
+        # Guard index 0 so it copies index 1 instead of self-duplicating
+        if num_records > 1 and len(dup_idx) > 0:
+            order_ids[dup_idx] = order_ids[np.where(dup_idx > 0, dup_idx - 1, 1)]
 
         # Malformed & far-future timestamps
         if len(ts_idx) > 0:
@@ -259,12 +261,41 @@ def generate_historical_transactions(
     return df, stats
 
 
+def _format_prefixed_id(val: Any, prefix: str) -> Optional[str]:
+    """Safely format numeric/string Kaggle IDs without turning NaN into '<prefix>_nan' or ints into '.0'."""
+    if pd.isna(val):
+        return None
+    if isinstance(val, (int, np.integer)):
+        return f"{prefix}_{int(val)}"
+    if isinstance(val, (float, np.floating)):
+        if np.isfinite(val) and float(val).is_integer():
+            return f"{prefix}_{int(val)}"
+        return f"{prefix}_{val}"
+    text = str(val).strip()
+    if not text or text.lower() == "nan":
+        return None
+    if text.endswith(".0") and text[:-2].lstrip("-").isdigit():
+        text = text[:-2]
+    return f"{prefix}_{text}"
+
+
+def _parse_kaggle_timestamps(series: pd.Series) -> pd.Series:
+    """Fast vectorized UTC timestamp parsing for Kaggle CSV without slow dateutil fallback warnings."""
+    parsed = pd.to_datetime(series, format="%Y-%m-%d %H:%M:%S UTC", errors="coerce")
+    remaining = parsed.isna() & series.notna()
+    if remaining.any():
+        fallback = pd.to_datetime(series.loc[remaining], format="mixed", errors="coerce", utc=True)
+        parsed.loc[remaining] = fallback.dt.tz_localize(None)
+    return parsed
+
+
 def convert_kaggle_csv_to_transactions(
     kaggle_csv_path: Path,
     output_csv_path: Path,
     max_rows: int | None = None,
     include_views: bool = False,
     chunksize: int = 200_000,
+    products_catalog_output_path: Path | None = None,
 ) -> Path:
     """
     Convert raw Kaggle Multi-Category Store CSV
@@ -276,8 +307,11 @@ def convert_kaggle_csv_to_transactions(
     - Chunked reading avoids OOM on multi-GB files (e.g. `2019-Oct.csv` = 5.3 GB).
     - Product `view` events are excluded by default (`include_views=False`) so views are never
       falsely counted as `Completed` revenue orders.
-    - Missing `category_code`, invalid `price`, and unparseable `event_time` are preserved as
-      NULL/NaN (never fabricated) so downstream Veracity checks & quarantine handle them honestly.
+    - Missing `category_code`, `user_id`, `product_id`, invalid `price`, and unparseable `event_time`
+      are preserved as NULL/NaN (never fabricated as `CUST_nan` or synthetic dates) so downstream
+      Veracity checks & quarantine handle them honestly.
+    - When `products_catalog_output_path` is provided, derives a matching `products_catalog.csv`
+      from the Kaggle product metadata (`product_id`, `brand`, `category_code`, `price`).
     """
     logger.info("Converting Kaggle dataset from %s (chunksize=%d)...", kaggle_csv_path, chunksize)
     output_csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -292,6 +326,7 @@ def convert_kaggle_csv_to_transactions(
     rows_written = 0
     order_seq = 1
     first_chunk = True
+    catalog_records: Dict[str, Dict[str, Any]] = {}
 
     with pd.read_csv(kaggle_csv_path, chunksize=chunksize) as reader:
         for chunk in reader:
@@ -327,20 +362,64 @@ def convert_kaggle_csv_to_transactions(
                 else:
                     status_series = pd.Series(["Unknown"] * n, index=chunk.index, dtype=object)
 
-                parsed_ts = pd.to_datetime(chunk["event_time"], errors="coerce", utc=True)
-                ts_series = parsed_ts.dt.tz_localize(None).dt.strftime("%Y-%m-%d %H:%M:%S")
-                ts_series = ts_series.where(parsed_ts.notna(), None)
+                parsed_ts = _parse_kaggle_timestamps(chunk["event_time"])
+                ts_series = parsed_ts.dt.strftime("%Y-%m-%d %H:%M:%S").where(parsed_ts.notna(), None)
+
+                cust_series = chunk["user_id"].map(lambda x: _format_prefixed_id(x, "CUST"))
+                prod_series = chunk["product_id"].map(lambda x: _format_prefixed_id(x, "PROD"))
+                price_series = pd.to_numeric(chunk["price"], errors="coerce")
+
+                if products_catalog_output_path is not None:
+                    brands = (
+                        chunk["brand"] if "brand" in chunk.columns else pd.Series([None] * n, index=chunk.index)
+                    )
+                    for pid, brand_val, cat_val, price_val in zip(
+                        prod_series, brands, cat_series, price_series
+                    ):
+                        if pid is None or pd.isna(pid):
+                            continue
+                        brand_str = (
+                            str(brand_val).strip().title()
+                            if not pd.isna(brand_val) and str(brand_val).strip()
+                            else "Unknown"
+                        )
+                        cat_str = (
+                            str(cat_val).strip()
+                            if not pd.isna(cat_val) and str(cat_val).strip()
+                            else "uncategorized"
+                        )
+                        p_float = (
+                            round(float(price_val), 2)
+                            if not pd.isna(price_val) and np.isfinite(price_val) and float(price_val) > 0
+                            else 0.0
+                        )
+                        existing = catalog_records.get(pid)
+                        if existing is None:
+                            sub_name = cat_str.split(".")[-1].replace("_", " ").capitalize()
+                            catalog_records[pid] = {
+                                "Product_ID": pid,
+                                "Product_Name": f"{brand_str} {sub_name} ({pid})",
+                                "Brand": brand_str,
+                                "Category": cat_str,
+                                "List_Price": p_float,
+                                "Base_Cost": round(p_float * 0.70, 2),
+                                "Supplier_Region": "Kaggle-Global",
+                            }
+                        else:
+                            if existing["Brand"] == "Unknown" and brand_str != "Unknown":
+                                existing["Brand"] = brand_str
+                            if existing["Category"] == "uncategorized" and cat_str != "uncategorized":
+                                existing["Category"] = cat_str
+                            if existing["List_Price"] <= 0.0 and p_float > 0.0:
+                                existing["List_Price"] = p_float
+                                existing["Base_Cost"] = round(p_float * 0.70, 2)
 
                 out = pd.DataFrame(
                     {
                         "Order_ID": order_ids,
-                        "Customer_ID": chunk["user_id"].where(chunk["user_id"].notna(), None).map(
-                            lambda x: None if x is None else f"CUST_{x}"
-                        ),
-                        "Product_ID": chunk["product_id"].where(chunk["product_id"].notna(), None).map(
-                            lambda x: None if x is None else f"PROD_{x}"
-                        ),
-                        "Price": pd.to_numeric(chunk["price"], errors="coerce"),
+                        "Customer_ID": cust_series,
+                        "Product_ID": prod_series,
+                        "Price": price_series,
                         "Category": cat_series,
                         "Order_Status": status_series,
                         "Timestamp": ts_series,
@@ -368,6 +447,29 @@ def convert_kaggle_csv_to_transactions(
                 "Timestamp",
             ]
         ).to_csv(output_csv_path, index=False)
+
+    if products_catalog_output_path is not None:
+        products_catalog_output_path.parent.mkdir(parents=True, exist_ok=True)
+        catalog_cols = [
+            "Product_ID",
+            "Product_Name",
+            "Brand",
+            "Category",
+            "List_Price",
+            "Base_Cost",
+            "Supplier_Region",
+        ]
+        catalog_df = (
+            pd.DataFrame(list(catalog_records.values()), columns=catalog_cols)
+            if catalog_records
+            else pd.DataFrame(columns=catalog_cols)
+        )
+        catalog_df.to_csv(products_catalog_output_path, index=False)
+        logger.info(
+            "Saved derived Kaggle products catalog (%d products) to %s",
+            len(catalog_df),
+            products_catalog_output_path,
+        )
 
     logger.info(
         "Saved standardized transactions CSV (%d written from %d read rows) to %s",
@@ -426,7 +528,13 @@ if __name__ == "__main__":
 
     if args.kaggle_csv:
         target = LOCAL_DATA_DIR / "raw" / "transactions_csv" / "transactions.csv"
-        convert_kaggle_csv_to_transactions(Path(args.kaggle_csv), target, max_rows=args.rows)
+        prod_target = LOCAL_DATA_DIR / "raw" / "products_csv" / "products_catalog.csv"
+        convert_kaggle_csv_to_transactions(
+            Path(args.kaggle_csv),
+            target,
+            max_rows=args.rows,
+            products_catalog_output_path=prod_target,
+        )
     else:
         prepare_local_raw_datasets(num_records=args.rows, force_regenerate=args.force)
 

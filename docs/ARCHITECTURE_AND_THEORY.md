@@ -30,7 +30,8 @@ Theo bài giảng *Note 8 - Big Data Architecture*, hệ thống xử lý dữ l
   - Tối ưu hóa cho các tệp dung lượng lớn (từ hàng trăm MB đến hàng TB) và luồng đọc tuần tự thông lượng cao.
   - Cấu hình thực nghiệm trên cụm Docker: `dfs.blocksize = 134217728` (**128 MB**) và `dfs.replication = 1` (khi mở rộng lên cụm vật lý sẽ đặt `dfs.replication = 3` theo chiến lược: 1 bản sao tại nút cục bộ, 1 bản sao tại rack khác, và 1 bản sao cùng rack từ xa đó).
 - **Giải quyết bài toán Tệp Nhỏ (*Small Files Problem*)**:
-  - Việc lưu hàng vạn tệp kích thước vài KB lên HDFS sẽ làm cạn kiệt bộ nhớ RAM của NameNode. Trong dự án (`src/storage/hdfs_storage_manager.py`), dữ liệu trước khi ghi xuống tầng *Refined* và *Partitioned* đều được gom nhóm (`coalesce` / `repartition`) thành các tệp lớn tương thích với kích thước Block 128MB.
+  - Việc lưu hàng vạn tệp kích thước vài KB lên HDFS sẽ làm cạn kiệt bộ nhớ RAM của NameNode. Trong dự án (`src/storage/hdfs_storage_manager.py`), dữ liệu batch trước khi ghi xuống tầng *Refined* và *Partitioned* đều được gom nhóm (`coalesce` / `repartition`) thành các tệp lớn hơn.
+  - *Lưu ý môi trường lab:* Tập thực nghiệm 1.05M giao dịch chỉ nặng ~29.7 MB sau nén nên 12 tệp phân vùng tháng trung bình **2.47 MB/tệp** (vẫn nhỏ hơn Block 128 MB). Ở nhánh streaming, `hdfs_query` ghi mỗi 30 giây theo `year=/month=/event_type=/`, nên khi chạy dài ngày ở môi trường production cần job compaction định kỳ để tránh tích tụ Small Files.
 
 ### 2.2. Định Dạng Cột Apache Parquet & Thuật Toán Nén Snappy (`note3_HDFS.pdf` - Slide 41-43)
 Khác với định dạng dòng (`CSV`, `JSON`) phải quét toàn bộ bản ghi trên đĩa ngay cả khi truy vấn chỉ cần vài cột, **Apache Parquet** lưu trữ dữ liệu theo định dạng cột (*Column-oriented binary format*):
@@ -51,8 +52,8 @@ Theo bài giảng *Note 5 - Distributed Message Queue (Apache Kafka)*:
    - Topic `clickstream-events` được chia thành **3 Partitions** để mở rộng thông lượng đọc/ghi song song.
    - Kafka **chỉ bảo đảm thứ tự thông điệp trong phạm vi một Partition đơn lẻ**. Do đó, `ClickstreamEventGenerator` sử dụng **Semantic Partitioning** với khóa bản ghi là `key = user_id` (`note5_Kafka.pdf` Slide 23): mọi sự kiện (`view -> cart -> purchase`) của cùng một người dùng luôn được định tuyến về cùng một Partition theo đúng trình tự thời gian phát sinh.
 3. **Độ bền ghi (*Durable Writes*) & Consumer Offsets**:
-   - Producer cấu hình `acks = 'all'` (`request.required.acks = -1`, Slide 22) để đảm bảo bản ghi chỉ được coi là *committed* khi toàn bộ các *In-Sync Replicas (ISRs)* đã ghi vào commit log.
-   - Spark Structured Streaming quản lý vị trí đọc thông qua **Offset** và lưu trữ bền vững trong thư mục `checkpointLocation` trên HDFS để đảm bảo ngữ nghĩa xử lý chịu lỗi (*fault tolerance*).
+   - Producer cấu hình `acks = 'all'` (`request.required.acks = -1`, Slide 22) để đảm bảo bản ghi chỉ được coi là *committed* khi toàn bộ các *In-Sync Replicas (ISRs)* đã ghi vào commit log. (*Lưu ý lab:* môi trường Docker Compose chạy **1 Kafka Broker**, `RF = 1` nên `ISR = 1`; khi lên cụm production `>= 3` broker sẽ bật `RF = 3`, `min.insync.replicas = 2`.)
+   - Spark Structured Streaming quản lý vị trí đọc thông qua **Offset** và lưu trữ bền vững trong thư mục `checkpointLocation` riêng cho từng query trên HDFS để đảm bảo ngữ nghĩa xử lý chịu lỗi (*fault tolerance*). Trên nhánh `append` ghi HDFS sử dụng `.dropDuplicatesWithinWatermark(["event_id"])` (Spark 3.5+) để khử trùng có giới hạn state; trên nhánh `update` ghi Serving DB dùng **idempotent upsert** (`ON CONFLICT DO UPDATE`) tránh lỗi `UnsupportedOperationChecker` do nối chuỗi 2 toán tử stateful trong `update` mode.
 
 ---
 

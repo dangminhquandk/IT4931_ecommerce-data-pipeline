@@ -9,12 +9,16 @@ venv/
 env/
 
 # Local data & checkpoints (keep serving_layer.db for instant Dashboard preview, ignore heavy generated raw/parquet files)
+data/dataset kaggle/
 data/raw/
 data/refined/
 data/partitioned/
 data/checkpoints/
+data/*.db-wal
+data/*.db-shm
 *.parquet
 *.snappy.parquet
+bao_cao_IT4931_nhom3_Hientai.pdf
 .pytest_cache/
 
 # Spark / Hadoop local artifacts

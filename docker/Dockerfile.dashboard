@@ -6,12 +6,14 @@ RUN pip install --no-cache-dir \
     streamlit==1.35.0 \
     plotly==5.22.0 \
     pandas==2.2.2 \
+    pyarrow==16.1.0 \
     numpy==1.26.4 \
+    psutil==5.9.8 \
     psycopg2-binary==2.9.9 \
     sqlalchemy==2.0.30
 
 COPY src /app/src
-COPY data /app/data
+COPY sql /app/sql
 COPY .streamlit /app/.streamlit
 
 ENV PYTHONPATH=/app

@@ -9,7 +9,7 @@
   - Nguyễn Xuân Hồng Quân — `202416321`
   - Đặng Minh Quân — `202416323`
 
-> **Đồng bộ số liệu:** Toàn bộ con số dưới đây được trích xuất trực tiếp từ `data/serving_layer.db` sau lần chạy `scripts/run_local_demo.py --rows 1050000 --events 3600` ngày `26/12/2026` (chế độ cục bộ PyArrow/Pandas/SQLite; số đo trên cụm Docker/Spark cần thực thi lại qua `scripts/submit_spark_jobs.sh` khi bật Docker daemon).
+> **Đồng bộ số liệu:** Toàn bộ con số dưới đây được trích xuất trực tiếp từ `data/serving_layer.db` sau lần chạy `scripts/run_local_demo.py --rows 1050000 --events 3600 --force` ngày `27/12/2026` (chế độ cục bộ PyArrow/Pandas/SQLite với **Row Group đồng nhất `100,000` dòng** cho cả Unpartitioned và Partitioned Parquet; số đo trên cụm Docker/Spark cần thực thi lại qua `scripts/submit_spark_jobs.sh` khi bật Docker daemon).
 
 ---
 
@@ -19,7 +19,7 @@ Hệ thống được triển khai theo mô hình **Lambda Architecture** gồm 
 
 ### 1. Tập dữ liệu sử dụng trong thực nghiệm
 1. **Dữ liệu Lịch sử (Batch Dataset):**
-   - Quy mô: **1,050,000 bản ghi giao dịch** (`transactions.csv`, dung lượng **94.48 MB**) liên kết với bảng danh mục **2,000 sản phẩm** (`products_catalog.csv`) và **85,000 khách hàng**.
+   - Quy mô: **1,050,000 bản ghi giao dịch** (`transactions.csv`, dung lượng **94.48 MB**) liên kết với bảng danh mục **2,000 sản phẩm** (`products_catalog.csv`) và **85,000 khách hàng** (trong đó **84,987** khách hàng có ít nhất 1 đơn `Completed` được đưa vào phân cụm RFM; 13 khách hàng còn lại không có đơn hoàn tất).
    - Cấu trúc trường: `Order_ID`, `Customer_ID`, `Product_ID`, `Price`, `Category`, `Order_Status`, `Timestamp` (kèm thuộc tính danh mục: `Product_Name`, `Brand`, `Base_Cost`, `Supplier_Region`).
    - Dữ liệu bẩn/biên có kiểm soát (`1.2%`): thiếu/rỗng khóa chính, `Timestamp` sai định dạng hoặc năm tương lai `2099`, `Price` âm / bằng `0` / `NaN`, `Order_Status` ngoài enum hợp lệ, `Category` rỗng/whitespace, và `Order_ID` trùng có xung đột giá & trạng thái.
 2. **Dữ liệu Luồng Thời gian thực (Streaming Clickstream):**
@@ -44,27 +44,27 @@ Mỗi dòng `clean_records_retained` thể hiện đúng số bản ghi còn s�
 | **Duplicate Order_ID Deduplication** | `1,050,000` | `3,757` | **`1,041,203`** | `0.358%` | Khử trùng tất định: ưu tiên trạng thái cuối (`Refunded > Returned > Cancelled > Completed > Processing`), sau đó `event_ts` mới nhất |
 
 ### 2. Đối chiếu Dung lượng Lưu trữ & Tỷ lệ Nén giữa 3 Tầng HDFS
-Trên nền tảng lưu trữ với `dfs.blocksize = 128 MB` và `dfs.replication = 1`:
+Trên nền tảng lưu trữ với `dfs.blocksize = 128 MB`, `dfs.replication = 1`, và **Row Group đồng nhất `100,000` dòng** ở cả 2 tầng Parquet:
 
 | Tầng Lưu Trữ | Định Dạng | Nén | Chiến Lược Phân Vùng | Dung Lượng (MB) | Tỷ Lệ Nén | Số Tệp | TB/Tệp (MB) |
 |---|---|---|---|---:|---:|---:|---:|
 | **1. Raw Data Layer (Baseline)** | CSV (Text) | `NONE` | Không phân vùng (`/data/raw/transactions_csv`) | **94.48 MB** | `1.00×` | `1` | `94.48 MB` |
-| **2. Refined Data Layer** | Apache Parquet | `SNAPPY` + Dictionary | Không phân vùng (`/data/refined/...`) | **27.05 MB** | **`3.49×`** | `1` | `27.05 MB` |
-| **3. Partitioned Data Layer** | Apache Parquet | `SNAPPY` + Dictionary | Phân vùng `year=/month=/` (`/data/partitioned/...`) | **32.30 MB** | **`2.92×`** | `12` | `2.69 MB` |
+| **2. Refined Data Layer** | Apache Parquet | `SNAPPY` + Dictionary | Không phân vùng (`/data/refined/...`) | **29.13 MB** | **`3.24×`** | `1` | `29.13 MB` |
+| **3. Partitioned Data Layer** | Apache Parquet | `SNAPPY` + Dictionary | Phân vùng `year=/month=/` (`/data/partitioned/...`) | **29.67 MB** | **`3.18×`** | `12` | `2.47 MB` |
 
 > **Nhận xét học thuật (Note 3 — HDFS & Parquet):**
-> - **Parquet + Snappy + Dictionary + Sort-on-Write** giảm dung lượng từ **94.48 MB** xuống **27.05 MB** (tiết kiệm **71.4%** dung lượng đĩa).
-> - Bản phân vùng lớn hơn bản không phân vùng `5.25 MB` do mỗi trong 12 tệp tháng mang Footer Metadata & Dictionary riêng — đổi lại khả năng **Partition Pruning** khi lọc theo thời gian.
+> - **Parquet + Snappy + Dictionary + Sort-on-Write** giảm dung lượng từ **94.48 MB** xuống **29.13 MB** (tiết kiệm **69.2%** dung lượng đĩa).
+> - Bản phân vùng lớn hơn bản không phân vùng `0.54 MB` do mỗi trong 12 tệp tháng mang Footer Metadata & Dictionary riêng — đổi lại khả năng **Partition Pruning** khi lọc theo thời gian.
 
 ### 3. Thực nghiệm Ảnh hưởng của Kích thước Row Group (`parquet.block.size`)
 Dung lượng quét (`scan_volume_mb`) được đo **trực tiếp từ Parquet Footer Column Chunk metadata** (`total_compressed_size`) sau khi áp dụng Column Projection (`Category`, `Price`, `Order_Status`) và bộ lọc `Price > 500 AND Order_Status == 'Completed'` (đã qua 1 lần warm-up + trung bình 3 lần đo):
 
 | Mục tiêu Row Group | Thời Gian Ghi (s) | Dung Lượng (MB) | Truy Vấn TB (s) | Quét Metadata (MB) | Đỉnh RAM (MB) | Ghi chú thực tế (Row Groups quét) |
 |---:|---:|---:|---:|---:|---:|---|
-| **32 MB** | `0.240s` | `27.12 MB` | **`0.0079s`** | `4.513 MB` | `1,255.23 MB` | Tập 27.1 MB < 32 MB; thực tế `5/5` RGs |
-| **64 MB** | `0.223s` | `26.76 MB` | `0.0093s` | `4.291 MB` | `1,361.48 MB` | Tập 26.8 MB < 64 MB; thực tế `3/3` RGs |
-| **128 MB** | `0.214s` | `26.65 MB` | `0.0142s` | `4.243 MB` | `1,432.06 MB` | Tập 26.6 MB < 128 MB; thực tế `2/2` RGs |
-| **256 MB** | `0.204s` | **`26.37 MB`** | `0.0138s` | **`4.137 MB`** | `1,456.08 MB` | Tập 26.4 MB < 256 MB; thực tế `1/1` RGs |
+| **32 MB** | `0.278s` | `27.12 MB` | **`0.0101s`** | `4.513 MB` | `1,334.59 MB` | Tập 27.1 MB < 32 MB; thực tế `5/5` RGs |
+| **64 MB** | `0.257s` | `26.76 MB` | `0.0121s` | `4.291 MB` | `1,414.64 MB` | Tập 26.8 MB < 64 MB; thực tế `3/3` RGs |
+| **128 MB** | `0.240s` | `26.65 MB` | `0.0217s` | `4.243 MB` | `1,494.95 MB` | Tập 26.6 MB < 128 MB; thực tế `2/2` RGs |
+| **256 MB** | `0.227s` | **`26.37 MB`** | `0.0164s` | **`4.137 MB`** | `1,517.17 MB` | Tập 26.4 MB < 256 MB; thực tế `1/1` RGs |
 
 ---
 
@@ -105,45 +105,47 @@ Trên tổng số **1,041,203 giao dịch sạch**:
 ## IV. KẾT QUẢ XỬ LÝ LUỒNG THỜI GIAN THỰC — SPEED LAYER (CORE 3)
 
 Thực nghiệm trên **3,650 sự kiện Clickstream** (3,600 chuẩn + 50 biên/ngoại lệ) với:
-- **Sliding Window:** Độ dài `1 phút (60s)`, bước trượt `10s` → **`124` cửa sổ trượt** (bao gồm cả các cửa sổ chỉ chứa sự kiện trễ bị loại để tránh hụt thống kê).
+- **Sliding Window:** Độ dài `1 phút (60s)`, bước trượt `10s` → **`122` cửa sổ trượt** (loại bỏ cửa sổ đuôi dở dang `w_end > max_accepted_ts` để cửa sổ mới nhất phản ánh trọn vẹn 60s, vẫn giữ lại các cửa sổ chỉ chứa sự kiện trễ bị loại để tránh hụt thống kê; tổng `1,623` dòng trong `streaming_category_metrics`).
 - **Dynamic Event-Time Watermark (`10 phút = 600s`):** tính trực tiếp từ `max_event_ts_seen - 10 phút` theo thứ tự đến (không dùng cờ giả `delay_seconds`):
   - **Poison pill bị chặn (`invalid event_type / negative price / bad timestamp`):** `30` sự kiện.
   - **Future clock-skew bị chặn trước khi cập nhật watermark:** `10` sự kiện.
   - **Trùng `event_id` (khử trùng retry Kafka):** `10` sự kiện.
-  - **Sự kiện trễ hợp lệ được chấp nhận (`<= 600s`):** `145` sự kiện.
-  - **Sự kiện trễ vượt ngưỡng watermark bị loại (duy nhất):** `73` sự kiện.
+  - **Sự kiện trễ hợp lệ được chấp nhận (`<= 600s`):** `174` sự kiện duy nhất (`1,044` lượt cộng dồn trên cửa sổ trượt).
+  - **Sự kiện trễ vượt ngưỡng watermark bị loại:** `59` sự kiện duy nhất (`354` lượt trên `66` cửa sổ).
+- **Cửa sổ hoàn chỉnh mới nhất (`v_lambda_unified_sales` — Speed Layer):** `2026-12-27 03:04:20 → 03:05:20` ghi nhận `566` sự kiện, `530` người dùng, `540` phiên, `52` lượt mua, doanh số **`$61,538.24`** (`13.23%` chuyển đổi).
 
 ---
 
 ## V. KẾT QUẢ THỰC NGHIỆM BENCHMARK SQL (PHẦN IV ĐỀ XUẤT)
 
-Thực thi **1 lần warm-up + 3 lần đo (lấy median)** để giảm nhiễu OS Page Cache. `Bytes Read` của Parquet được đo trực tiếp từ **Parquet Footer Column Chunk metadata** (`total_compressed_size` của đúng cột & Row Group vượt qua Predicate Pushdown / Partition Pruning), CPU được đo theo delta `cpu_times()`:
+Thực thi **1 lần warm-up + 3 lần đo (lấy median)** để giảm nhiễu OS Page Cache trên chế độ cục bộ (`[PyArrow Local Scan — Catalyst Equivalent]`). **Cả Unpartitioned và Partitioned Parquet đều dùng Row Group đồng nhất `100,000` dòng** để đảm bảo so sánh công bằng (*apples-to-apples*). `Bytes Read` của Parquet được đo trực tiếp từ **Parquet Footer Column Chunk metadata** (`total_compressed_size` của đúng cột & Row Group vượt qua Predicate Pushdown / Partition Pruning), CPU được đo theo delta `cpu_times()`:
 
 | Truy Vấn | Mô Hình Lưu Trữ | Thời Gian (s) | Bytes Read (MB) | Dòng RG Quét | CPU (%) | RAM (MB) | Tăng Tốc | Giảm I/O |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Q1 (Partition Pruning)** | `(1) CSV thô (Baseline)` | `0.4519s` | `94.475 MB` | `1,050,000` | `14.89%` | `1,626.56 MB` | `1.00×` | `0.00%` |
-| **Q1 (Partition Pruning)** | `(2) Unpartitioned Parquet` | `0.0101s` | `2.785 MB` | `250,000` | `22.54%` | `1,627.58 MB` | `44.88×` | `97.05%` |
-| **Q1 (Partition Pruning)** | `(3) Partitioned Parquet` | **`0.0064s`** | **`1.680 MB`** | **`125,561`** | `28.92%` | `1,628.11 MB` | **`70.26×`** | **`98.22%`** |
-| **Q2 (Predicate Pushdown)** | `(1) CSV thô (Baseline)` | `0.4502s` | `94.475 MB` | `1,050,000` | `14.82%` | `1,634.34 MB` | `1.00×` | `0.00%` |
-| **Q2 (Predicate Pushdown)** | `(2) Unpartitioned Parquet` | `0.0155s` | `11.658 MB` | `1,041,203` | `52.03%` | `1,688.25 MB` | `29.06×` | `87.66%` |
-| **Q2 (Predicate Pushdown)** | `(3) Partitioned Parquet` | **`0.0125s`** | **`6.555 MB`** | **`466,799`** | `43.95%` | `1,691.88 MB` | **`35.90×`** | **`93.06%`** |
-| **Q3 (Full Group By)** | `(1) CSV thô (Baseline)` | `0.4977s` | `94.475 MB` | `1,050,000` | `14.69%` | `1,802.78 MB` | `1.00×` | `0.00%` |
-| **Q3 (Full Group By)** | `(2) Unpartitioned Parquet` | **`0.0327s`** | **`11.665 MB`** | `1,041,203` | `37.80%` | `1,815.53 MB` | **`15.21×`** | **`87.65%`** |
-| **Q3 (Full Group By)** | `(3) Partitioned Parquet` | `0.0425s` | `14.023 MB` | `1,041,203` | `37.84%` | `1,831.77 MB` | `11.70×` | `85.16%` |
-| **Q4 (Join + Q4 Filter)** | `(1) CSV thô (Baseline)` | `0.4622s` | `94.475 MB` | `1,050,000` | `14.78%` | `1,842.33 MB` | `1.00×` | `0.00%` |
-| **Q4 (Join + Q4 Filter)** | `(2) Unpartitioned Parquet` | `0.0205s` | `3.706 MB` | `291,203` | `19.53%` | `1,842.56 MB` | `22.57×` | `96.08%` |
-| **Q4 (Join + Q4 Filter)** | `(3) Partitioned Parquet` | **`0.0180s`** | **`3.456 MB`** | **`240,296`** | `23.98%` | `1,842.70 MB` | **`25.66×`** | **`96.34%`** |
+| **Q1 (Partition Pruning)** | `(1) CSV thô (Baseline)` | `0.4887s` | `94.475 MB` | `1,050,000` | `14.83%` | `1,724.55 MB` | `1.00×` | `0.00%` |
+| **Q1 (Partition Pruning)** | `(2) Unpartitioned Parquet` | `0.0100s` | `2.477 MB` | `200,000` | `25.58%` | `1,731.84 MB` | `49.07×` | `97.38%` |
+| **Q1 (Partition Pruning)** | `(3) Partitioned Parquet` | **`0.0088s`** | **`1.540 MB`** | **`125,561`** | `18.30%` | `1,732.00 MB` | **`55.24×`** | **`98.37%`** |
+| **Q2 (Predicate Pushdown)** | `(1) CSV thô (Baseline)` | `0.4778s` | `94.475 MB` | `1,050,000` | `14.85%` | `1,744.89 MB` | `1.00×` | `0.00%` |
+| **Q2 (Predicate Pushdown)** | `(2) Unpartitioned Parquet` | **`0.0188s`** | **`13.048 MB`** | `1,041,203` | `47.85%` | `1,769.20 MB` | **`25.37×`** | **`86.19%`** |
+| **Q2 (Predicate Pushdown)** | `(3) Partitioned Parquet` | `0.0190s` | `13.211 MB` | `1,032,239` | `50.80%` | `1,778.84 MB` | `25.10×` | `86.02%` |
+| **Q3 (Full Group By)** | `(1) CSV thô (Baseline)` | `0.5334s` | `94.475 MB` | `1,050,000` | `14.56%` | `1,850.77 MB` | `1.00×` | `0.00%` |
+| **Q3 (Full Group By)** | `(2) Unpartitioned Parquet` | **`0.0382s`** | **`13.055 MB`** | `1,041,203` | `37.41%` | `1,860.78 MB` | **`13.97×`** | **`86.18%`** |
+| **Q3 (Full Group By)** | `(3) Partitioned Parquet` | `0.0474s` | `13.338 MB` | `1,041,203` | `33.10%` | `1,865.30 MB` | `11.24×` | `85.88%` |
+| **Q4 (Join + Q4 Filter)** | `(1) CSV thô (Baseline)` | `0.4935s` | `94.475 MB` | `1,050,000` | `14.63%` | `1,871.06 MB` | `1.00×` | `0.00%` |
+| **Q4 (Join + Q4 Filter)** | `(2) Unpartitioned Parquet` | **`0.0201s`** | `3.324 MB` | `241,203` | `20.39%` | `1,871.61 MB` | **`24.50×`** | `96.48%` |
+| **Q4 (Join + Q4 Filter)** | `(3) Partitioned Parquet` | `0.0209s` | **`3.222 MB`** | **`240,296`** | `19.80%` | `1,870.08 MB` | `23.63×` | **`96.59%`** |
 
 ### Phân tích nổi bật
-- **Q1 & Q4 (có lọc `year`/`month`):** Partition Pruning loại bỏ 10–11 thư mục tháng không liên quan (`FilesScanned: 1/12` ở Q1, `2/12` ở Q4), giúp giảm **96.34% – 98.22% I/O** và tăng tốc **25.66× – 70.26×** so với CSV thô.
-- **Q2 (lọc chọn lọc `Price > 650` & `electronics.smartphone`):** Vì dữ liệu đã được sắp xếp (*Sort-on-Write*) theo `(year, month, Category, Price)`, trong từng phân vùng tháng có các Row Group không chứa `smartphone`, nhờ đó **Partitioned Parquet** vẫn cắt bớt số dòng RG cần đọc xuống `466,799 / 1,041,203` (`6.555 MB`, **35.90×** nhanh hơn CSV).
-- **Q3 (quét toàn bộ lịch sử, không lọc `year`/`month`):** **Unpartitioned Parquet** nhanh hơn (`0.0327s` vs `0.0425s`) và đọc ít byte hơn (`11.665 MB` vs `14.023 MB`) vì chỉ mở 1 tệp liên tục thay vì 12 tệp phân vùng nhỏ.
+- **Q1 (lọc `year=2025, month=11`):** Partition Pruning loại bỏ `11/12` thư mục tháng (`FilesScanned: 1/12`, `RowGroupsScanned: 2/2`), giảm **`98.37%` I/O** (`1.540 MB` vs `94.475 MB`) và đạt tốc độ **`55.24×`** nhanh hơn CSV thô (và đọc ít hơn `37.8%` byte so với Unpartitioned `2.477 MB`).
+- **Q2 (lọc chọn lọc `Price > 650` & `electronics.smartphone`, không lọc `year/month`):** Khi chuẩn hóa cùng kích thước Row Group `100,000` dòng, **Unpartitioned và Partitioned Parquet đạt hiệu năng ngang nhau** (`0.0188s / 13.048 MB` vs `0.0190s / 13.211 MB`), xác nhận rằng Q2 **không hưởng lợi từ Partition Pruning** (chi phí footer 12 tệp hơi nhỉnh hơn 1 tệp đơn lẻ).
+- **Q3 (quét toàn bộ lịch sử, không lọc `year`/`month`):** **Unpartitioned Parquet** nhanh hơn (`0.0382s` vs `0.0474s`) và đọc ít byte hơn (`13.055 MB` vs `13.338 MB`) vì chỉ mở 1 tệp liên tục thay vì 12 tệp phân vùng nhỏ.
+- **Q4 (Join `products_catalog` + lọc Quý 4 `month IN (11, 12)`):** Partition Pruning (`FilesScanned: 2/12`) giúp **Partitioned Parquet** đọc ít byte nhất (**`3.222 MB`**, giảm **`96.59%` I/O**), trong khi thời gian thực thi ngang ngửa Unpartitioned (`0.0209s` vs `0.0201s`) vì chi phí JOIN & Group By ở tầng Python/Pandas chiếm tỷ trọng lớn ở quy mô ~240k dòng.
 
 ---
 
 ## VI. KIỂM CHỨNG NGOẠI LỆ, TRƯỜNG HỢP BIÊN & GIỚI HẠN HỆ THỐNG
 
-### 1. Các nhóm ngoại lệ & trường hợp biên đã được gia cố và kiểm thử tự động (`tests/test_edge_cases.py`, 11/11 PASS)
+### 1. Các nhóm ngoại lệ & trường hợp biên đã được gia cố và kiểm thử tự động (`tests/test_edge_cases.py` + `tests/test_pipeline.py`, **25/25 PASS**)
 1. **Tầng Thu thập / Nạp Kaggle (`historical_data_loader.py`):**
    - Đọc theo chunk (tránh OOM với `2019-Oct.csv` 5.3 GB); loại bỏ mặc định sự kiện `view` (không bao giờ gán thành đơn `Completed`); giữ nguyên `NULL`/`NaN` cho `category_code`, `price`, `event_time` lỗi thay vì bịa dữ liệu; tự tạo thư mục đích.
 2. **Tầng Lưu trữ & Veracity ETL (`hdfs_storage_manager.py`):**
@@ -159,7 +161,7 @@ Thực thi **1 lần warm-up + 3 lần đo (lấy median)** để giảm nhiễu
    - Khử trùng `event_id` trên cả Spark và local; chặn poison pill & đưa vào `quarantine_records`.
    - Chặn **future clock-skew** trước khi cập nhật watermark; watermark động `max_event_ts_seen - 10 phút` (chấp nhận đúng biên `600s`, loại `601s`).
    - Chịu được luồng rỗng `[]`, toàn bộ là poison pill hoặc toàn bộ quá hạn; vẫn ghi nhận cửa sổ chỉ chứa sự kiện trễ bị loại; đặt `conversion_rate_pct = 0.0` khi `view_count == 0`.
-   - Trên Spark Structured Streaming: thêm `maxOffsetsPerTrigger`, `startingOffsets="earliest"`, `checkpointLocation` riêng cho `serving_query`/`hdfs_query`/`quarantine_query`, **idempotent upsert**, và giám sát mọi stream qua `awaitAnyTermination()` + `query.exception()`.
+   - Trên Spark Structured Streaming: thêm `maxOffsetsPerTrigger`, `startingOffsets="earliest"`, `checkpointLocation` riêng cho cả 4 query (`serving_query`/`category_query`/`hdfs_query`/`quarantine_query`), **idempotent upsert**, `dropDuplicatesWithinWatermark` trên nhánh `append` ghi HDFS, và giám sát mọi stream qua `awaitAnyTermination()` + `query.exception()`.
 5. **Tầng Phục vụ & Benchmark (`db_client.py`, `sql_benchmark.py`, `sql/init.sql`):**
    - `write_dataframe(..., if_exists="replace")` dùng `DELETE + INSERT` trong 1 transaction, **giữ nguyên toàn bộ `PRIMARY KEY` và `INDEX`**.
    - Bổ sung `upsert_dataframe` (`ON CONFLICT DO UPDATE`), view hợp nhất `v_lambda_unified_sales`, cờ `REQUIRE_POSTGRES=true` trong Docker để tránh *split-brain* âm thầm sang SQLite.
@@ -168,4 +170,5 @@ Thực thi **1 lần warm-up + 3 lần đo (lấy median)** để giảm nhiễu
 ### 2. Giới hạn môi trường lab (cần nêu minh bạch khi phản biện)
 - **Single-node Docker Lab:** 1 Zookeeper, 1 Kafka Broker (`RF=1` → `acks=all` chưa có ISR failover đa node), 1 HDFS NameNode (SPOF) + 1 DataNode (`dfs.replication=1`), `dfs.permissions.enabled=false`, Spark RPC tắt mã hóa/SSL.
 - **Bài toán Small Files:** Khi ghi streaming mỗi 30s phân vùng `year=/month=/event_type=/`, cần job compaction định kỳ trong môi trường production để tránh đầy RAM NameNode.
-- **Tài liệu PDF cũ:** `bao_cao_IT4931_nhom3_Hientai.pdf` là bản chụp ngày `18/11/2026` trước khi vá lỗi; nhóm cần xuất lại slide theo số liệu đã đồng bộ ở báo cáo này.
+- **Tài liệu PDF cũ:** `bao_cao_IT4931_nhom3_Hientai.pdf` (mtime `17/11/2026`, nội dung ghi `18/11/2026`) là bản chụp trước khi vá lỗi; nhóm cần xuất lại slide theo số liệu đã đồng bộ ở báo cáo này.
+- **Cảnh báo hạ tầng:** Toàn bộ `docker-compose.yml`, `Dockerfile.spark` (`bitnamilegacy/spark:3.5.1-debian-12-r7` + Kafka/JDBC JARs), `Dockerfile.dashboard`, và `scripts/submit_spark_jobs.sh` đã được rà soát/sửa lỗi tĩnh; tuy nhiên máy phát triển hiện chưa bật Docker daemon nên cần kiểm thử thực chạy trên máy có Docker (`amd64` hoặc emulation cho `bde2020/hadoop-*`).

@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS batch_top_products (
     total_units_sold BIGINT NOT NULL,
     total_revenue NUMERIC(18, 2) NOT NULL,
     avg_price NUMERIC(12, 2) NOT NULL,
-    profit_margin_pct NUMERIC(6, 2) NOT NULL,
+    profit_margin_pct NUMERIC(10, 2) NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS streaming_window_metrics (
     remove_cart_count BIGINT NOT NULL,
     purchase_count BIGINT NOT NULL,
     gross_sales NUMERIC(16, 2) NOT NULL,
-    conversion_rate_pct NUMERIC(6, 2) NOT NULL,
+    conversion_rate_pct NUMERIC(10, 2) NOT NULL,
     late_events_accepted BIGINT DEFAULT 0,
     late_events_dropped BIGINT DEFAULT 0,
     processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -139,7 +139,7 @@ CREATE TABLE IF NOT EXISTS storage_comparison (
     compression_codec VARCHAR(32) NOT NULL,
     partition_strategy VARCHAR(128) NOT NULL,
     total_size_mb NUMERIC(12, 2) NOT NULL,
-    compression_ratio NUMERIC(6, 2) NOT NULL,
+    compression_ratio NUMERIC(10, 2) NOT NULL,
     file_count INT NOT NULL,
     avg_file_size_mb NUMERIC(10, 2) NOT NULL,
     hdfs_block_size_mb INT DEFAULT 128,

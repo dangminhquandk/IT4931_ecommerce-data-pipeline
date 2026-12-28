@@ -140,31 +140,107 @@ def _detect_periods_from_partition_dir(part_dir: Path) -> Tuple[int, int, Tuple[
     return best_year, best_month, multi
 
 
+def _read_spark_metric(metrics: Any, key: str) -> int | None:
+    """Read a Spark SQLMetric value from either a Scala Map (Py4J) or a Python dict (tests)."""
+    if metrics is None:
+        return None
+    if isinstance(metrics, dict):
+        if key not in metrics:
+            return None
+        val = metrics[key]
+        return int(val.value()) if hasattr(val, "value") else int(val)
+    if metrics.contains(key):
+        entry = metrics.get(key)
+        if hasattr(entry, "get"):
+            entry = entry.get()
+        return int(entry.value()) if hasattr(entry, "value") else int(entry)
+    return None
+
+
+def _iter_spark_plan_children(node: Any) -> List[Any]:
+    """Return child SparkPlan nodes from either a Scala Seq (Py4J) or a Python sequence."""
+    if not hasattr(node, "children"):
+        return []
+    children_obj = node.children()
+    if children_obj is None:
+        return []
+    if isinstance(children_obj, (list, tuple)):
+        return list(children_obj)
+    out: List[Any] = []
+    it = children_obj.iterator()
+    while it.hasNext():
+        out.append(it.next())
+    return out
+
+
 def _extract_spark_scan_metrics(q_df: Any) -> Tuple[float | None, int | None]:
     """
-    Extract real `bytesRead` and `numOutputRows` from Spark Catalyst executedPlan metrics
-    when available (Spark 3.x SQLMetrics). Returns `(None, None)` if unavailable.
+    Extract real bytes read and rows scanned from Spark 3.x Catalyst executedPlan metrics.
+    Recursively unwraps `AdaptiveSparkPlanExec.finalPhysicalPlan()` and `QueryStageExec.plan()`
+    so scan leaves (`FileSourceScanExec`) are reached even when AQE is enabled.
+    Reads `filesSize` (Spark 3.5 SQLMetric key) with fallbacks to `bytesRead` / `size of files read`.
     """
     try:
         executed_plan = q_df._jdf.queryExecution().executedPlan()
-        leaves = executed_plan.collectLeaves()
+        leaves: List[Any] = []
+        visited: set[int] = set()
+
+        def _collect_scan_leaves(node: Any) -> None:
+            if node is None:
+                return
+            node_key = id(node)
+            if node_key in visited:
+                return
+            visited.add(node_key)
+
+            # Unwrap AdaptiveSparkPlanExec -> finalPhysicalPlan()
+            if hasattr(node, "finalPhysicalPlan"):
+                try:
+                    inner = node.finalPhysicalPlan()
+                    if inner is not None and id(inner) != node_key:
+                        _collect_scan_leaves(inner)
+                        return
+                except Exception:
+                    pass
+
+            # Unwrap QueryStageExec (ShuffleQueryStageExec / BroadcastQueryStageExec) -> plan()
+            if hasattr(node, "plan"):
+                try:
+                    inner = node.plan()
+                    if inner is not None and id(inner) != node_key:
+                        _collect_scan_leaves(inner)
+                        return
+                except Exception:
+                    pass
+
+            children = _iter_spark_plan_children(node)
+            if children:
+                for child in children:
+                    _collect_scan_leaves(child)
+            else:
+                leaves.append(node)
+
+        _collect_scan_leaves(executed_plan)
+
         total_bytes = 0
         total_rows = 0
         found_bytes = False
         found_rows = False
-        it = leaves.iterator()
-        while it.hasNext():
-            leaf = it.next()
+        for leaf in leaves:
+            if not hasattr(leaf, "metrics"):
+                continue
             metrics = leaf.metrics()
-            if metrics.contains("size of files read"):
-                total_bytes += int(metrics.get("size of files read").get().value())
-                found_bytes = True
-            elif metrics.contains("bytesRead"):
-                total_bytes += int(metrics.get("bytesRead").get().value())
-                found_bytes = True
-            if metrics.contains("numOutputRows"):
-                total_rows += int(metrics.get("numOutputRows").get().value())
+            for byte_key in ("filesSize", "bytesRead", "size of files read"):
+                bval = _read_spark_metric(metrics, byte_key)
+                if bval is not None:
+                    total_bytes += bval
+                    found_bytes = True
+                    break
+            rval = _read_spark_metric(metrics, "numOutputRows")
+            if rval is not None:
+                total_rows += rval
                 found_rows = True
+
         return (
             round(total_bytes / (1024 * 1024), 3) if found_bytes else None,
             int(total_rows) if found_rows else None,
@@ -203,24 +279,31 @@ class SQLBenchmarkRunner:
         - Automatically adapts Q1/Q4 year & month filters to the actual partitions on disk.
         """
         raw_csv_file = base_data_dir / "raw" / "transactions_csv" / "transactions.csv"
-        prod_parquet_file = base_data_dir / "refined" / "products_parquet" / "products_catalog.snappy.parquet"
-        unpart_parquet_file = (
-            base_data_dir / "refined" / "transactions_parquet_unpartitioned" / "part-00000.snappy.parquet"
-        )
+        prod_parquet_dir = base_data_dir / "refined" / "products_parquet"
+        unpart_parquet_dir = base_data_dir / "refined" / "transactions_parquet_unpartitioned"
         part_parquet_dir = base_data_dir / "partitioned" / "transactions_parquet_partitioned"
 
-        for required in (raw_csv_file, prod_parquet_file, unpart_parquet_file):
-            if not required.exists():
-                raise FileNotFoundError(
-                    f"Required benchmark dataset missing: {required}. Run ETL first."
-                )
+        if not raw_csv_file.exists():
+            raise FileNotFoundError(
+                f"Required benchmark dataset missing: {raw_csv_file}. Run ETL first."
+            )
+        prod_parquet_files = sorted(prod_parquet_dir.rglob("*.parquet")) if prod_parquet_dir.exists() else []
+        unpart_parquet_files = sorted(unpart_parquet_dir.rglob("*.parquet")) if unpart_parquet_dir.exists() else []
+        if not prod_parquet_files:
+            raise FileNotFoundError(
+                f"Required benchmark dataset missing: no *.parquet in {prod_parquet_dir}. Run ETL first."
+            )
+        if not unpart_parquet_files:
+            raise FileNotFoundError(
+                f"Required benchmark dataset missing: no *.parquet in {unpart_parquet_dir}. Run ETL first."
+            )
 
         target_year, target_month, q4_months = _detect_periods_from_partition_dir(part_parquet_dir)
         queries = build_benchmark_queries(target_year, target_month, q4_months)
 
         raw_csv_size_mb = raw_csv_file.stat().st_size / (1024 * 1024)
         all_part_files = sorted(part_parquet_dir.rglob("*.parquet"))
-        products_df = pq.read_table(prod_parquet_file).to_pandas()
+        products_df = pq.read_table(prod_parquet_files).to_pandas()
         proc = psutil.Process(os.getpid())
 
         storage_models = [
@@ -242,13 +325,15 @@ class SQLBenchmarkRunner:
                 if arch_code == "RAW_CSV":
                     def _run_once() -> Tuple[int, float, bool, bool, str]:
                         df = pd.read_csv(raw_csv_file)
+                        df["Price"] = pd.to_numeric(df["Price"], errors="coerce")
                         ts_clean = df["Timestamp"].astype(str).str.replace(r"\s+UTC$", "", regex=True)
                         ts = pd.to_datetime(ts_clean, errors="coerce")
                         df["year"] = ts.dt.year
                         df["month"] = ts.dt.month
                         self._execute_pandas_query(qid, df, products_df, target_year, target_month, q4_months)
                         plan = (
-                            "*(1) FileScan csv [Order_ID,Customer_ID,Product_ID,Price,Category,Order_Status,Timestamp] "
+                            "[PyArrow Local Scan — Catalyst Equivalent] "
+                            "FileScan csv [Order_ID,Customer_ID,Product_ID,Price,Category,Order_Status,Timestamp] "
                             "Batched: false, Format: CSV, PartitionFilters: [], PushedFilters: []"
                         )
                         return len(df), raw_csv_size_mb, False, False, plan
@@ -258,16 +343,18 @@ class SQLBenchmarkRunner:
                         qid, target_year, target_month, q4_months
                     )
                     bytes_read_mb, rg_rows_scanned, rgs_scan, rgs_total = measure_parquet_scan_stats(
-                        [unpart_parquet_file], cols, filters
+                        unpart_parquet_files, cols, filters
                     )
 
                     def _run_once() -> Tuple[int, float, bool, bool, str]:
-                        table = pq.read_table(unpart_parquet_file, columns=cols, filters=filters)
+                        table = pq.read_table(unpart_parquet_files, columns=cols, filters=filters)
                         df = table.to_pandas()
                         self._execute_pandas_query(qid, df, products_df, target_year, target_month, q4_months)
                         plan = (
-                            f"*(1) ColumnarToRow +- FileScan parquet {cols} "
+                            f"[PyArrow Local Scan — Catalyst Equivalent] "
+                            f"ColumnarToRow +- FileScan parquet {cols} "
                             f"Batched: true, Format: Parquet (Snappy), "
+                            f"FilesScanned: {len(unpart_parquet_files)}/{len(unpart_parquet_files)}, "
                             f"RowGroupsScanned: {rgs_scan}/{rgs_total}, "
                             f"PartitionFilters: [], PushedFilters: [{pushed_str}]"
                         )
@@ -300,7 +387,8 @@ class SQLBenchmarkRunner:
                     def _run_once() -> Tuple[int, float, bool, bool, str]:
                         if not part_files:
                             return 0, 0.0, True, part_pruning, (
-                                f"*(1) EmptyPartitionScan PartitionFilters: {part_filter_str}"
+                                f"[PyArrow Local Scan — Catalyst Equivalent] "
+                                f"EmptyPartitionScan PartitionFilters: {part_filter_str}"
                             )
                         dataset = ds.dataset(
                             str(part_parquet_dir),
@@ -311,7 +399,8 @@ class SQLBenchmarkRunner:
                         df = table.to_pandas()
                         self._execute_pandas_query(qid, df, products_df, target_year, target_month, q4_months)
                         plan = (
-                            f"*(1) AdaptiveSparkPlan +- ColumnarToRow +- FileScan parquet {cols} "
+                            f"[PyArrow Local Scan — Catalyst Equivalent] "
+                            f"ColumnarToRow +- FileScan parquet {cols} "
                             f"Batched: true, Format: Parquet (Snappy), "
                             f"FilesScanned: {len(part_files)}/{len(all_part_files)}, "
                             f"RowGroupsScanned: {rgs_scan}/{rgs_total}, "
@@ -540,6 +629,7 @@ class SQLBenchmarkRunner:
         try:
             raw_csv_df = (
                 spark.read.csv(self.hdfs_config.raw_transactions_csv_path, header=True, inferSchema=True)
+                .withColumn("Price", F.col("Price").cast("double"))
                 .withColumn(
                     "event_ts",
                     F.to_timestamp(F.regexp_replace(F.trim(F.col("Timestamp")), r"\s+UTC$", "")),
@@ -549,7 +639,9 @@ class SQLBenchmarkRunner:
             )
             unpart_df = spark.read.parquet(self.hdfs_config.refined_transactions_unpartitioned_path)
             part_df = spark.read.parquet(self.hdfs_config.partitioned_transactions_path)
-            prod_df = spark.read.parquet(self.hdfs_config.refined_products_parquet_path)
+            prod_df = spark.read.parquet(
+                self.hdfs_config.refined_products_parquet_path
+            ).dropDuplicates(["Product_ID"])
 
             raw_csv_df.createOrReplaceTempView("tx_raw_csv")
             unpart_df.createOrReplaceTempView("tx_unpart_parquet")
@@ -575,9 +667,9 @@ class SQLBenchmarkRunner:
             queries = build_benchmark_queries(target_year, target_month, q4_months)
 
             views = [
-                ("(1) CSV thô (Baseline)", "tx_raw_csv", False, False),
-                ("(2) Parquet không phân vùng (Unpartitioned Parquet)", "tx_unpart_parquet", True, False),
-                ("(3) Parquet tối ưu hóa phân vùng (Partitioned Parquet)", "tx_part_parquet", True, True),
+                ("(1) CSV thô (Baseline)", "tx_raw_csv", False),
+                ("(2) Parquet không phân vùng (Unpartitioned Parquet)", "tx_unpart_parquet", True),
+                ("(3) Parquet tối ưu hóa phân vùng (Partitioned Parquet)", "tx_part_parquet", True),
             ]
 
             proc = psutil.Process(os.getpid())
@@ -587,7 +679,10 @@ class SQLBenchmarkRunner:
             for q_meta in queries:
                 csv_time = None
                 csv_bytes = 0.0
-                for arch_label, view_name, pushdown, pruning in views:
+                for arch_label, view_name, pushdown in views:
+                    pruning = (view_name == "tx_part_parquet") and (
+                        q_meta["query_id"] in ("Q1_Partition_Pruning", "Q4_Complex_Join_CBO")
+                    )
                     sql_text = q_meta["sql"].format(table=view_name)
 
                     # Warm-up

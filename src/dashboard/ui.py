@@ -107,7 +107,8 @@ NAV_ICONS = ["grid", "bars", "activity", "gauge"]
 
 def global_css() -> str:
     nav_icon_rules = "".join(
-        f'[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:nth-child({i + 1}) > div:last-child::before'
+        f'[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:nth-child({i + 1}) > div:last-child::before,'
+        f'[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label:nth-child({i + 1}) > div:last-child::before'
         f'{{-webkit-mask-image:url("{_icon_data_uri(n)}");mask-image:url("{_icon_data_uri(n)}");}}'
         for i, n in enumerate(NAV_ICONS)
     )
@@ -140,23 +141,26 @@ html, body, .stApp, [class*="css"], button, input, textarea, select {{ font-fami
 * {{ scrollbar-width: thin; scrollbar-color: rgba(23,37,84,.18) transparent; }}
 :focus-visible {{ outline: 2px solid rgba(37,99,235,.55); outline-offset: 2px; border-radius: 8px; }}
 
-/* ---- Streamlit chrome ---- */
-[data-testid="stSidebar"], [data-testid="collapsedControl"], [data-testid="stDecoration"],
-[data-testid="stToolbarActions"], #MainMenu, .stDeployButton, footer {{ display: none !important; }}
-header[data-testid="stHeader"] {{ background: transparent; height: 0; }}
+/* ---- Streamlit chrome (dual selectors: Streamlit 1.35 + 1.67) ---- */
+[data-testid="stSidebar"], [data-testid="collapsedControl"], [data-testid="stExpandSidebarButton"],
+[data-testid="stDecoration"], [data-testid="stToolbarActions"], [data-testid="stAppToolbar"],
+#MainMenu, .stDeployButton, footer {{ display: none !important; }}
+header[data-testid="stHeader"], header[data-testid="stAppHeader"] {{ background: transparent; height: 0; }}
 [data-testid="stStatusWidget"] {{
   position: fixed; right: 20px; bottom: 20px; top: auto; z-index: 1000;
   background: rgba(255,255,255,.9); border: 1px solid var(--hair); border-radius: 999px;
   padding: 2px 10px; box-shadow: var(--shadow-sm);
 }}
-.block-container {{ max-width: 1380px; padding: 14px 32px 56px; }}
+.block-container, [data-testid="stMainBlockContainer"] {{ max-width: 1380px; padding: 14px 32px 56px; }}
 [data-testid="stVerticalBlock"] {{ gap: 16px; }}
 [data-testid="stHorizontalBlock"] {{ gap: 16px; }}
-.element-container:has(> .stMarkdown style), .element-container:has(.marker) {{ display: none; }}
+.element-container:has(> .stMarkdown style), .element-container:has(.marker),
+[data-testid="stElementContainer"]:has(> .stMarkdown style), [data-testid="stElementContainer"]:has(.marker) {{ display: none; }}
 [data-stale="true"], .stale-element {{ opacity: .55 !important; transition: opacity .25s var(--ease); }}
 
-/* ---- Panels: every bordered container is a glass panel ---- */
-[data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"] {{
+/* ---- Panels: every bordered container is a glass panel (Streamlit 1.35 + 1.67) ---- */
+[data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"],
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .panel-anchor) {{
   background: var(--panel);
   border: 1px solid rgba(255,255,255,.95) !important;
   border-radius: var(--r-lg) !important;
@@ -164,27 +168,39 @@ header[data-testid="stHeader"] {{ background: transparent; height: 0; }}
   padding: 4px 6px;
   animation: rise .42s var(--ease) both;
 }}
-[data-testid="stVerticalBlockBorderWrapper"] [data-testid="stVerticalBlockBorderWrapper"] {{
+[data-testid="stVerticalBlockBorderWrapper"] [data-testid="stVerticalBlockBorderWrapper"],
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .panel-anchor) [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .panel-anchor) {{
   animation: none;
 }}
 @keyframes rise {{ from {{ opacity: .35; transform: translateY(6px); }} to {{ opacity: 1; transform: none; }} }}
 
 [data-testid="column"] > [data-testid="stVerticalBlockBorderWrapper"],
 [data-testid="column"] > [data-testid="stVerticalBlockBorderWrapper"] > div,
-[data-testid="column"] > [data-testid="stVerticalBlockBorderWrapper"] > div > [data-testid="stVerticalBlock"] {{ height: 100%; }}
-[data-testid="column"] > [data-testid="stVerticalBlockBorderWrapper"] > div > [data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"] {{ flex: 1 1 auto; }}
+[data-testid="column"] > [data-testid="stVerticalBlockBorderWrapper"] > div > [data-testid="stVerticalBlock"],
+[data-testid="stColumn"] > [data-testid="stVerticalBlock"],
+[data-testid="stColumn"] > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"],
+[data-testid="stColumn"] > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"] > [data-testid="stVerticalBlock"] {{ height: 100%; }}
+[data-testid="column"] > [data-testid="stVerticalBlockBorderWrapper"] > div > [data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"],
+[data-testid="stColumn"] > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"] {{ flex: 1 1 auto; }}
 
-/* ---- Floating glass bar ---- */
-[data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"]:has(.nav-anchor) {{
+/* ---- Floating glass bar (Streamlit 1.35 + 1.67) ---- */
+[data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"]:has(.nav-anchor),
+[data-testid="stLayoutWrapper"]:has(> [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] .nav-anchor),
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .nav-anchor) {{
   position: sticky; top: 12px; z-index: 990;
+  animation: none;
+}}
+[data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"]:has(.nav-anchor),
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .nav-anchor) {{
   background: linear-gradient(180deg, rgba(255,255,255,.78), rgba(255,255,255,.58)) !important;
   -webkit-backdrop-filter: saturate(180%) blur(18px); backdrop-filter: saturate(180%) blur(18px);
+  border: 1px solid rgba(255,255,255,.95) !important;
   border-radius: 22px !important;
   box-shadow: inset 0 1px 0 rgba(255,255,255,1), 0 0 0 1px rgba(37,99,235,.08), 0 10px 30px -14px rgba(23,37,84,.22);
   padding: 0 8px; margin-bottom: 6px;
-  animation: none;
 }}
-[data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"]:has(.nav-anchor) [data-testid="stHorizontalBlock"] {{ align-items: center; gap: 12px; }}
+[data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"]:has(.nav-anchor) [data-testid="stHorizontalBlock"],
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .nav-anchor) [data-testid="stHorizontalBlock"] {{ align-items: center; gap: 12px; }}
 .brand {{ display: flex; align-items: center; gap: 12px; min-width: 0; padding: 8px 0; }}
 .brand-mark {{
   width: 38px; height: 38px; border-radius: 12px; flex: none; display: grid; place-items: center; color: #fff;
@@ -194,33 +210,45 @@ header[data-testid="stHeader"] {{ background: transparent; height: 0; }}
 .brand-name {{ font-weight: 650; font-size: 15px; color: var(--navy); letter-spacing: -.01em; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 .brand-sub {{ font-size: 12px; color: var(--muted); line-height: 1.3; white-space: nowrap; }}
 
-/* Segmented navigation (st.radio restyled) */
-[data-testid="column"]:has(.navm) [data-testid="stRadio"] > label {{ display: none; }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] {{
+/* Segmented navigation (st.radio restyled — Streamlit 1.35 + 1.67) */
+[data-testid="column"]:has(.navm) [data-testid="stRadio"] > label,
+[data-testid="stColumn"]:has(.navm) [data-testid="stRadio"] > label {{ display: none; }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"],
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] {{
   display: flex; flex-wrap: nowrap; gap: 2px; padding: 4px; margin: 0 auto; width: fit-content;
   background: rgba(234,244,255,.75); border: 1px solid rgba(37,99,235,.08); border-radius: 16px;
   box-shadow: inset 0 1px 2px rgba(23,37,84,.05);
 }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label {{
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label {{
   margin: 0 !important; padding: 8px 14px 8px 12px; border-radius: 12px; cursor: pointer;
   transition: background .22s var(--ease), box-shadow .22s var(--ease), color .22s var(--ease);
 }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:first-child {{ display: none; }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:last-child {{ display: flex; align-items: center; gap: 8px; }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:last-child::before {{
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:first-child,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label > div:first-child {{ display: none; }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:last-child,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label > div:last-child {{ display: flex; align-items: center; gap: 8px; }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:last-child::before,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label > div:last-child::before {{
   content: ""; width: 16px; height: 16px; flex: none; background: var(--muted);
   -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
   transition: background .22s var(--ease);
 }}
 {nav_icon_rules}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label p {{ font-size: 13.5px; font-weight: 550; color: var(--muted); white-space: nowrap; margin: 0; transition: color .22s var(--ease); }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:hover {{ background: rgba(255,255,255,.7); }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:hover p {{ color: var(--text); }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) {{
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label p,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label p {{ font-size: 13.5px; font-weight: 550; color: var(--muted); white-space: nowrap; margin: 0; transition: color .22s var(--ease); }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:hover,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label:hover {{ background: rgba(255,255,255,.7); }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:hover p,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label:hover p {{ color: var(--text); }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:has(input:checked),
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) {{
   background: #fff; box-shadow: 0 1px 2px rgba(23,37,84,.08), 0 6px 16px -8px rgba(37,99,235,.45), inset 0 0 0 1px rgba(37,99,235,.10);
 }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) p {{ color: var(--navy); font-weight: 650; }}
-[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) > div:last-child::before {{ background: var(--primary); }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) p,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) p {{ color: var(--navy); font-weight: 650; }}
+[data-testid="column"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) > div:last-child::before,
+[data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label:has(input:checked) > div:last-child::before {{ background: var(--primary); }}
 
 /* Infrastructure status */
 .infra {{ display: flex; justify-content: flex-end; gap: 4px; flex-wrap: nowrap; }}
@@ -378,8 +406,8 @@ div[role="radiogroup"] > label p {{ font-size: 12.5px; font-weight: 600; color: 
 div[role="radiogroup"] > label:has(input:checked) {{ background: #fff; box-shadow: 0 1px 3px rgba(23,37,84,.1); }}
 div[role="radiogroup"] > label:has(input:checked) p {{ color: var(--navy); }}
 [data-testid="stSlider"] {{ padding: 0 8px; }}
-[data-testid="stTickBar"] {{ display: none; }}
-[data-testid="stThumbValue"], [data-testid="stSlider"] div {{ font-family: var(--font) !important; font-size: 12.5px; font-weight: 600; color: var(--navy); }}
+[data-testid="stTickBar"], [data-testid="stSliderTickBar"] {{ display: none; }}
+[data-testid="stThumbValue"], [data-testid="stSliderThumbValue"], [data-testid="stSlider"] div {{ font-family: var(--font) !important; font-size: 12.5px; font-weight: 600; color: var(--navy); }}
 [data-testid="stCode"] code, .stCodeBlock code {{ white-space: pre-wrap !important; word-break: break-word; }}
 [data-testid="stCode"] pre, .stCodeBlock pre {{
   background: rgba(248,251,255,.95) !important; border: 1px solid var(--hair); border-radius: 12px !important;
@@ -402,19 +430,24 @@ div[role="radiogroup"] > label:has(input:checked) p {{ color: var(--navy); }}
   .score-item:nth-child(3) {{ border-left: 0; }}
 }}
 @media (max-width: 900px) {{
-  .block-container {{ padding: 10px 14px 48px; }}
+  .block-container, [data-testid="stMainBlockContainer"] {{ padding: 10px 14px 48px; }}
   .hero {{ grid-template-columns: 1fr; }}
   .hero-meta {{ width: 100%; }}
   .kpis {{ grid-template-columns: repeat(2, minmax(0,1fr)); }}
   .specs {{ grid-template-columns: 1fr; }}
-  [data-testid="column"]:has(.navm) div[role="radiogroup"] {{ overflow-x: auto; max-width: 100%; }}
-  [data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"]:has(.nav-anchor) {{ position: relative; top: 0; }}
+  [data-testid="column"]:has(.navm) div[role="radiogroup"],
+  [data-testid="stColumn"]:has(.navm) div[role="radiogroup"] {{ overflow-x: auto; max-width: 100%; }}
+  [data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"]:has(.nav-anchor),
+  [data-testid="stLayoutWrapper"]:has(> [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] .nav-anchor),
+  [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .nav-anchor) {{ position: relative; top: 0; }}
 }}
 @media (max-width: 640px) {{
   .arch-wide {{ display: none; }}
   .arch-tall {{ display: block; }}
-  [data-testid="column"]:has(.navm) div[role="radiogroup"] {{ display: grid; grid-template-columns: 1fr 1fr; width: 100%; overflow: visible; }}
-  [data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:last-child {{ justify-content: center; }}
+  [data-testid="column"]:has(.navm) div[role="radiogroup"],
+  [data-testid="stColumn"]:has(.navm) div[role="radiogroup"] {{ display: grid; grid-template-columns: 1fr 1fr; width: 100%; overflow: visible; }}
+  [data-testid="column"]:has(.navm) div[role="radiogroup"] > label > div:last-child,
+  [data-testid="stColumn"]:has(.navm) div[role="radiogroup"] > label > div:last-child {{ justify-content: center; }}
   .score {{ grid-template-columns: 1fr; }}
   .score-item {{ border-left: 0; border-top: 1px solid var(--hair); padding: 12px 6px; }}
   .score-item:first-child {{ border-top: 0; }}
@@ -613,14 +646,26 @@ const W=document.querySelector('.wrap'),S=document.querySelector('.scroll');func
 </script></body></html>"""
 
 
+def _safe_script_json(obj: object) -> str:
+    """Serialize JSON for embedding inside <script>, neutralizing </script> and HTML tag breakouts."""
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 def table_html(columns: Sequence[dict], rows: Sequence[Sequence[tuple[object, str]]], page_size: int) -> tuple[str, int]:
     """columns: [{label, align, hl}]; rows: [[(sort_value, display_text), ...]]. Returns (html, height)."""
-    cols_json = json.dumps([{"label": esc(c["label"]), "align": c.get("align", "left"), "hl": c.get("hl", False)} for c in columns])
+    cols_json = _safe_script_json(
+        [{"label": esc(c["label"]), "align": c.get("align", "left"), "hl": c.get("hl", False)} for c in columns]
+    )
     data = [[{"v": (v if isinstance(v, (int, float)) else str(v)), "d": esc(d)} for v, d in r] for r in rows]
     doc = (
         _TABLE_TEMPLATE.replace("__FONT__", FONT)
         .replace("__COLS__", cols_json)
-        .replace("__ROWS__", json.dumps(data, ensure_ascii=False))
+        .replace("__ROWS__", _safe_script_json(data))
         .replace("__PS__", str(page_size))
     )
     visible = min(page_size, max(1, len(rows)))
