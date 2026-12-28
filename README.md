@@ -24,8 +24,8 @@ Dự án xây dựng và triển khai một hệ thống lưu trữ và xử lý
 | **Volume** *(Dung lượng)* | **>1,000,000 bản ghi** giao dịch lịch sử (`Order_ID, Customer_ID, Product_ID, Price, Category, Order_Status, Timestamp`) và luồng nhật ký Clickstream. | Lưu trữ phân tán trên **HDFS** (`Block size = 128MB`, `Replication = 1`), chuyển đổi sang định dạng cột **Parquet** + nén **Snappy** + *Dictionary Encoding*. |
 | **Velocity** *(Tốc độ)* | Luồng sự kiện Clickstream (`user_id, product_id, event_type, session_id, timestamp`) phát sinh liên tục theo thời gian thực. | **Apache Kafka** (`clickstream-events`, *Semantic Partitioning* theo `user_id`) kết hợp **Spark Structured Streaming** (*Sliding Window 1 phút, trượt 10 giây*). |
 | **Variety** *(Đa dạng)* | Kết hợp dữ liệu bảng **CSV** có cấu trúc (giao dịch lịch sử, danh mục sản phẩm) và nhật ký **JSON** bán cấu trúc (luồng sự kiện người dùng). | Chuẩn hóa đa định dạng tại tầng **Raw Data Layer** trên HDFS trước khi hợp nhất sang Parquet tại **Refined & Partitioned Layer**. |
-| **Veracity** *(Độ tin cậy)* | Xử lý dữ liệu khuyết thiếu (`NULL Category`), giá trị bất thường (`Price <= 0`), bản ghi trùng lặp (`Order_ID`), và dữ liệu luồng đến muộn (*Late-Arriving Data*). | Quy trình làm sạch tự động tại tầng **Refined Layer** và cơ chế **Watermarking (10 phút)** trên Spark Structured Streaming chống rò rỉ bộ nhớ *State Store*. |
-| **Value** *(Giá trị)* | Cung cấp báo cáo doanh thu, Top 10 sản phẩm bán chạy, phân khúc khách hàng **RFM (Spark MLlib K-Means)** và giám sát chuyển đổi thời gian thực. | Lưu trữ kết quả tổng hợp tại **PostgreSQL Serving Layer** và trực quan hóa trên **Streamlit Dashboard**. |
+| **Veracity** *(Độ tin cậy)* | Xử lý **7 kiểm tra chất lượng theo chuỗi waterfall** (`1,050,000 → 1,041,203` bản ghi sạch): thiếu khóa chính (`315`), timestamp lỗi/ngoài `[2015, 2026]` (`630`), giá trị `Price` âm/`0`/`NaN`/`Inf`/`>100k` (`3,780`), `Order_Status` ngoài 5 enum (`315`), khuyết `Category` (`3,780`), `Product_ID` mồ côi (`0`), khử trùng `Order_ID` tất định (`3,757`); cùng poison pill, clock-skew và dữ liệu luồng đến muộn (*Late-Arriving Data*). | Chuỗi làm sạch 7 bước tự động `Raw → Refined`, cách ly mẫu lỗi/vi phạm vào **`quarantine_records`** (`600` mẫu), hợp nhất Batch + Speed qua view **`v_lambda_unified_sales`**, và cơ chế **Watermarking (10 phút)** trên Spark Structured Streaming chống rò rỉ *State Store*. |
+| **Value** *(Giá trị)* | Cung cấp báo cáo doanh thu, Top 10 sản phẩm bán chạy (`LEFT JOIN`), phân khúc khách hàng **RFM (Spark MLlib K-Means)** và giám sát chuyển đổi thời gian thực. | Lưu trữ kết quả tổng hợp tại **PostgreSQL Serving Layer** (`11 bảng + 1 view v_lambda_unified_sales`) và trực quan hóa trên **Streamlit Dashboard** (`4` màn hình; xem ảnh chụp tại [`docs/images/`](docs/images/)). |
 
 ---
 
@@ -83,9 +83,14 @@ IT4931_ecommerce-data-pipeline/
 │   ├── Dockerfile.spark           # Container cho Apache Spark 3.5.1 (bitnamilegacy) + Kafka & JDBC JARs
 │   └── Dockerfile.dashboard       # Container cho Streamlit Dashboard (kèm pyarrow, psutil, sql/)
 ├── docs/
-│   ├── BAO_CAO_CHI_TIET_DU_AN_IT4931.md # Báo cáo tổng hợp chi tiết: Lý thuyết, Công cụ, Code & Luồng hoạt động
+│   ├── BAO_CAO_CHI_TIET_DU_AN_IT4931.md # Báo cáo tổng hợp chi tiết (12 phần: Lý thuyết, Code, Thực nghiệm, Giao diện & Phân công)
 │   ├── ARCHITECTURE_AND_THEORY.md       # Chuyên khảo lý thuyết IT4931 (HDFS, Parquet, Kafka, Spark, Lambda)
-│   └── EXPERIMENTAL_REPORT.md           # Báo cáo kết quả thực nghiệm định lượng trên 1,050,000 bản ghi
+│   ├── EXPERIMENTAL_REPORT.md           # Báo cáo kết quả thực nghiệm định lượng trên 1,050,000 bản ghi
+│   └── images/                          # Ảnh chụp độ phân giải cao (2x Retina) 4 màn hình Streamlit Dashboard
+│       ├── dashboard_overview.png       # Tổng quan: Hero, 6 KPIs, Lambda SVG, 3 tầng lưu trữ, 7 bước Veracity, Unified View & Quarantine
+│       ├── dashboard_batch.png          # Batch Analytics: Doanh thu, Danh mục, Top 10 SP, Trạng thái đơn, RFM K-Means
+│       ├── dashboard_streaming.png      # Real-time Streaming: Sliding Window 1m/10s, Phễu, Watermark 10m
+│       └── dashboard_benchmark.png      # Performance Benchmark: Q1–Q4, Row Group, Physical Plans
 ├── notebooks/
 │   └── IT4931_Ecommerce_Analysis_and_Benchmark.ipynb # Notebook phân tích, MLlib RFM & Benchmark
 ├── scripts/
@@ -180,7 +185,20 @@ IT4931_ecommerce-data-pipeline/
 
    ```bash
    # macOS / Linux:
-   ./.venv/bin/streamlit run src/dashboard/app.py
+   ./.venv/bin/python -m streamlit run src/dashboard/app.py
    # Windows PowerShell:
-   .\.venv\Scripts\streamlit run src/dashboard/app.py
+   .\.venv\Scripts\python -m streamlit run src/dashboard/app.py
    ```
+
+---
+
+## 🖼️ V. Minh Họa Giao Diện Streamlit Dashboard (`docs/images/`)
+
+Ảnh chụp thực tế từ giao diện **Liquid Glass** (chụp trực tiếp trên dữ liệu thực nghiệm `1,050,000` bản ghi trong `data/serving_layer.db`):
+
+| Màn hình Dashboard | Ảnh chụp độ phân giải cao | Nội dung chính |
+|---|---|---|
+| **1. Tổng quan (Overview)** | [`docs/images/dashboard_overview.png`](docs/images/dashboard_overview.png) (tách nửa trên/dưới: [`top`](docs/images/dashboard_overview_top.png) · [`bottom`](docs/images/dashboard_overview_bottom.png)) | 6 KPIs tổng hợp, sơ đồ luồng Lambda SVG, so sánh dung lượng 3 tầng HDFS (`94.48 → 29.13 → 29.67 MB`), bảng 7 kiểm tra **Veracity**, view hợp nhất **`v_lambda_unified_sales`** và bảng cách ly **`quarantine_records`**. |
+| **2. Batch Analytics** | [`docs/images/dashboard_batch.png`](docs/images/dashboard_batch.png) | Xu hướng doanh thu & số đơn theo tháng, doanh thu theo danh mục, Top 10 sản phẩm (`LEFT JOIN`), phân bố 5 trạng thái đơn hàng, phân cụm **RFM K-Means (`k=4`)**. |
+| **3. Real-time Streaming** | [`docs/images/dashboard_streaming.png`](docs/images/dashboard_streaming.png) | Thẻ cửa sổ trượt gần nhất, đồ thị chuỗi thời gian 1m/10s (`122` cửa sổ), phễu chuyển đổi, sơ đồ chồng lấn cửa sổ trượt và biểu đồ **Watermark 10 phút** (nhận vs loại). |
+| **4. Performance Benchmark** | [`docs/images/dashboard_benchmark.png`](docs/images/dashboard_benchmark.png) | Bảng điểm Q1–Q4 trên 3 mô hình lưu trữ, biểu đồ Thời gian / Bytes Read / RAM, thực nghiệm kích thước **Row Group (`32–256 MB`)** và kế hoạch thực thi vật lý (*PartitionFilters / PushedFilters*). |

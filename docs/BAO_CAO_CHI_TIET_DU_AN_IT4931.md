@@ -24,6 +24,11 @@
 5. [Phần 5: Luồng Hoạt Động Chi Tiết Của Hệ Thống (End-to-End Workflows)](#phần-5-luồng-hoạt-động-chi-tiết-của-hệ-thống-end-to-end-workflows)
 6. [Phần 6: Phương Pháp Thực Hiện & Quy Trình Vận Hành](#phần-6-phương-pháp-thực-hiện--quy-trình-vận-hành)
 7. [Phần 7: Kết Quả Thực Nghiệm & Đánh Giá Hiệu Năng](#phần-7-kết-quả-thực-nghiệm--đánh-giá-hiệu-năng)
+8. [Phần 8: Xử Lý Ngoại Lệ, Trường Hợp Biên & Kiểm Thử Tự Động](#phần-8-xử-lý-ngoại-lệ-trường-hợp-biên--kiểm-thử-tự-động)
+9. [Phần 9: Minh Họa Giao Diện Dashboard](#phần-9-minh-họa-giao-diện-dashboard)
+10. [Phần 10: Bảng Phân Công Công Việc Nhóm 3](#phần-10-bảng-phân-công-công-việc-nhóm-3)
+11. [Phần 11: Kết Luận, Hạn Chế Môi Trường Lab & Hướng Phát Triển](#phần-11-kết-luận-hạn-chế-môi-trường-lab--hướng-phát-triển)
+12. [Phần 12: Tài Liệu Tham Khảo](#phần-12-tài-liệu-tham-khảo)
 
 ---
 
@@ -153,7 +158,14 @@ IT4931_ecommerce-data-pipeline/
 └── docs/
     ├── BAO_CAO_CHI_TIET_DU_AN_IT4931.md
     ├── ARCHITECTURE_AND_THEORY.md
-    └── EXPERIMENTAL_REPORT.md
+    ├── EXPERIMENTAL_REPORT.md
+    └── images/                    # Ảnh chụp độ phân giải cao 4 màn hình Streamlit Dashboard
+        ├── dashboard_overview.png
+        ├── dashboard_overview_top.png
+        ├── dashboard_overview_bottom.png
+        ├── dashboard_batch.png
+        ├── dashboard_streaming.png
+        └── dashboard_benchmark.png
 ```
 
 ### 4.2. Giải thích Chi tiết Từng File Chính
@@ -305,6 +317,101 @@ Dự án hỗ trợ **chế độ kép**:
 | **Q2 (`Price>650 & smartphone`)** | `0.4778s` / `94.475 MB` | **`0.0188s` / `13.048 MB` (`25.37×`, `-86.19%`)** | `0.0190s` / `13.211 MB` (`25.10×`, `-86.02%`) | Ngang nhau khi cùng kích thước RG (không pruning) |
 | **Q3 (Full History Group By)** | `0.5334s` / `94.475 MB` | **`0.0382s` / `13.055 MB` (`13.97×`, `-86.18%`)** | `0.0474s` / `13.338 MB` (`11.24×`, `-85.88%`) | Unpartitioned nhanh hơn (1 tệp vs 12 tệp) |
 | **Q4 (Join + `month IN (11,12)`)** | `0.4935s` / `94.475 MB` | **`0.0201s`** / `3.324 MB` (`24.50×`, `-96.48%`) | `0.0209s` / **`3.222 MB`** (`23.63×`, `-96.59%`) | Pruning giảm I/O tối đa (`2/12` tệp); thời gian sát nhau do chi phí JOIN |
+
+---
+
+## Phần 8: Xử Lý Ngoại Lệ, Trường Hợp Biên & Kiểm Thử Tự Động
+
+Hệ thống được kiểm chứng toàn diện bởi bộ **25 bài kiểm thử tự động** chạy bằng `python -m unittest discover -s tests -v` (**25/25 PASS**, không yêu cầu JVM/Docker khi chạy kiểm thử cục bộ), gồm `tests/test_pipeline.py` (**1 bài kiểm thử tích hợp E2E toàn trình**) và `tests/test_edge_cases.py` (**24 bài kiểm thử ngoại lệ, hồi quy và trường hợp biên**).
+
+### 8.1. Ma trận Phòng vệ Ngoại lệ & Trường hợp Biên theo Tầng Kiến trúc
+
+| Nhóm kiểm thử | Lớp kiểm thử (`tests/`) | Số test | Ngoại lệ / Trường hợp biên trọng yếu đã gia cố |
+|---|---|---:|---|
+| **1. Tích hợp E2E Toàn trình** | `TestEndToEndPipeline` (`test_pipeline.py`) | `1` | Sinh 15,000 đơn + 600 clickstream → 3 tầng Parquet (`year=/month=/`) → Row Group (32–256 MB) → Batch Analytics + RFM `k=4` → Sliding Window 1m/10s → Benchmark 12 kịch bản (xác nhận Q1 giảm I/O so với CSV). |
+| **2. Ingestion & Kaggle CSV** | `TestIngestionEdgeCases` (`test_edge_cases.py`) | `4` | Đọc Kaggle theo chunk tránh OOM (`5.3 GB`); loại mặc định sự kiện `view` (không gán nhầm thành `Completed`); giữ nguyên `NULL`/`NaN` thay vì bịa dữ liệu hoặc sinh `"CUST_nan"`/`"PROD_nan"`; ép ID nguyên (không có `.0`); tự tạo `products_catalog.csv` tương ứng; guard biên `index == 0` khi tiêm trùng `Order_ID`. |
+| **3. Storage & Veracity ETL** | `TestStorageAndVeracityEdgeCases` (`test_edge_cases.py`) | `5` | Chuỗi 7 bước waterfall lọc khóa thiếu, timestamp `NaT`/năm `2099`, `Price` `0`/âm/`NaN`/`Inf`/`>100k`, enum `Order_Status` lạ; tra cứu `Category` từ catalog (fallback `'uncategorized'`); khử trùng `Order_ID` tất định (`Refunded > Returned > Cancelled > Completed > Processing`); chuẩn hóa bỏ hậu tố `" UTC"`; phân tích JSONL từng dòng (cách ly dòng hỏng `malformed_json_line`); hoán đổi thư mục phân vùng nguyên tử `_atomic_replace_directory` có rollback khi lỗi giữa chừng; chịu được tập rỗng (`N=0`). |
+| **4. Batch & MLlib RFM** | `TestBatchLayerEdgeCases` + mock K-Means (`test_edge_cases.py`) | `3` | Chịu được tập rỗng (`N=0`), `0` đơn `Completed`, ít hơn 4 khách hàng (`N<4`), đặc trưng RFM phương sai bằng `0` (gom về 1 cụm an toàn, chặn crash `KMeans(k=1)` trên Spark MLlib); `LEFT JOIN` bảo toàn `Product_ID` mồ côi với tie-breaker `Product_ID` tất định; khử trùng `products_catalog` trước khi join. |
+| **5. Streaming & Watermark** | `TestStreamingWatermarkEdgeCases` (`test_edge_cases.py`) | `5` | Luồng rỗng `[]` và `100%` poison pill; biên Watermark chính xác `600s` (nhận) vs `601s` (loại); chặn future clock-skew (`+2 giờ`) trước khi đẩy watermark; khử trùng `event_id`; `conversion_rate_pct = 0.0` khi `view_count == 0`; vẫn ghi cửa sổ chỉ chứa sự kiện trễ bị loại; **event-driven windowing** không bị OOM/treo với timestamp `1970-01-01` (`< 1s`); loại cửa sổ đuôi dở dang (`w_end > max_accepted_ts`) để `v_lambda_unified_sales` luôn phản ánh cửa sổ 60s đầy đủ; bọc `~F.coalesce(valid_cond, False)` chống lỗi SQL 3-giá-trị `NULL` trên Spark DLQ. |
+| **6. Serving, Benchmark & UI** | `TestServingDBAndBenchmarkEdgeCases` (`test_edge_cases.py`) | `7` | `DELETE + INSERT` bảo toàn `PRIMARY KEY` & `INDEX`; `upsert_dataframe` idempotent + chuẩn hóa `pd.Timestamp`/`datetime`/`np.datetime64`; kiểm tra SQL identifier chống SQL injection; **SQLite WAL chỉ bật khi ghi** (xác nhận SHA256 file `.db` không đổi khi mở read-only); mã hóa URL ký tự đặc biệt trong mật khẩu PostgreSQL; Benchmark tự nhận diện năm/tháng dữ liệu thực (chạy trên Kaggle `2019-Oct` lẫn `2025`), chịu được `Price` bẩn ở CSV và Parquet đa tệp; giải gói `AdaptiveSparkPlanExec.finalPhysicalPlan()` + `QueryStageExec.plan()` cho Spark AQE; **chống XSS trong `ui.table_html`** (`_safe_script_json` escape `<`/`>`/`&`) và xử lý `ranked()` khi `best == 0.0`. |
+
+### 8.2. Gia cố Hạ tầng Đóng gói Docker
+- **`.dockerignore`**: Loại trừ hơn `5.4 GB` dữ liệu cục bộ (`data/dataset kaggle/`, `data/raw/`, `data/refined/`, `data/partitioned/`), `.venv/`, `.git/`, và file PDF để giảm thời gian build Docker xuống vài giây.
+- **`docker/Dockerfile.spark`**: Sử dụng image ổn định `bitnamilegacy/spark:3.5.1-debian-12-r7` và tích hợp sẵn (*pre-bake*) 5 Maven JARs (`postgresql-42.7.3.jar`, `spark-sql-kafka-0-10_2.12-3.5.1.jar`, `kafka-clients-3.4.1.jar`, `spark-token-provider-kafka-0-10_2.12-3.5.1.jar`, `commons-pool2-2.11.1.jar`) nhằm tránh tải mạng lặp lại lúc `spark-submit`.
+
+---
+
+## Phần 9: Minh Họa Giao Diện Dashboard
+
+Ứng dụng **Streamlit Liquid Glass Dashboard** (`src/dashboard/app.py` + `src/dashboard/ui.py`) tổ chức thành **4 góc nhìn chuyên biệt**, kết nối trực tiếp tới tầng Serving (`PostgreSQL` trong cụm Docker hoặc `data/serving_layer.db` ở chế độ cục bộ). Toàn bộ hình ảnh dưới đây được chụp thực tế ở độ phân giải cao (2x Retina) từ ứng dụng đang chạy:
+
+### 9.1. Màn hình 1 — Tổng quan Kiến trúc Lambda, 3 Tầng Lưu trữ & Veracity (`?view=overview`)
+Hiển thị 6 chỉ số KPI cốt lõi (`1,041,203` đơn sạch, `$491.1M` doanh thu, `19,549` lượt sự kiện cửa sổ trượt, `530` người dùng hoạt động, tăng tốc tối đa `55.24×`, giảm tối đa `98.4%` I/O), sơ đồ luồng dữ liệu **Lambda Architecture** dạng SVG động gắn số liệu thực, biểu đồ so sánh dung lượng 3 tầng HDFS (`94.48 → 29.13 → 29.67 MB`), bảng cấu hình từ `src/config.py`, bảng **7 bước kiểm định Veracity**, bảng hợp nhất **`v_lambda_unified_sales`**, và bảng mẫu cách ly **`quarantine_records`**.
+
+![Dashboard Tổng quan Kiến trúc Lambda & Veracity](images/dashboard_overview.png)
+
+*(Ghi chú: Để thuận tiện đưa vào slide trình chiếu khổ ngang, màn hình Tổng quan cũng được lưu tách thành hai ảnh sắc nét là [`images/dashboard_overview_top.png`](images/dashboard_overview_top.png) và [`images/dashboard_overview_bottom.png`](images/dashboard_overview_bottom.png).)*
+
+### 9.2. Màn hình 2 — Phân tích Khối & Phân khúc RFM K-Means (`?view=batch`)
+Cho phép lọc động theo khoảng tháng (`2025-01` → `2025-12`) và danh mục sản phẩm; trực quan hóa xu hướng doanh thu/số đơn (đỉnh `2025-11` đạt `$59.1M`), doanh thu theo danh mục (`Computers · Notebook` dẫn đầu `34.2%`), Top 10 sản phẩm kèm biên lợi nhuận (`LEFT JOIN`), biểu đồ donut 5 trạng thái đơn hàng (`76.0%` hoàn tất), so sánh phân khúc khách hàng **RFM K-Means (`k=4`)** và bảng Top 10 tương tác cho phép sắp xếp theo từng cột.
+
+![Dashboard Batch Analytics & RFM K-Means](images/dashboard_batch.png)
+
+### 9.3. Màn hình 3 — Giám sát Luồng Thời gian thực, Sliding Window & Watermark (`?view=streaming`)
+Hiển thị dải chỉ số của cửa sổ trượt đầy đủ gần nhất (`03:04:20 → 03:05:20`: `566` sự kiện, `530` người dùng, `52` lượt mua, `$61.5K`, `13.23%` chuyển đổi), biểu đồ đường chuỗi thời gian trên `122` cửa sổ, phễu chuyển đổi `Xem → Thêm giỏ → Mua`, phân bố tương tác theo danh mục, sơ đồ SVG minh họa cơ chế chồng lấn `1 sự kiện → 6 cửa sổ`, biểu đồ **Watermark 10 phút** (phân biệt sự kiện trễ được nhận và sự kiện trễ bị loại trên `66/122` cửa sổ), và bảng chi tiết `streaming_window_metrics`.
+
+![Dashboard Real-time Streaming & Watermarking](images/dashboard_streaming.png)
+
+### 9.4. Màn hình 4 — Thực nghiệm Đối chứng Hiệu năng Benchmark SQL (`?view=benchmark`)
+Tổng hợp bảng điểm thời gian thực thi cho cả 4 truy vấn `Q1–Q4` trên 3 mô hình lưu trữ, 3 biểu đồ so sánh **Thời gian thực thi**, **Bytes Read (MB đo từ Parquet Footer metadata)** và **RAM RSS**, đồ thị thực nghiệm **Row Group Size (`32–256 MB`)**, khung giải thích tự động sinh từ cờ `Predicate Pushdown` / `Partition Pruning`, hai bảng dữ liệu sắp xếp được, và khối hiển thị **Kế hoạch Thực thi Vật lý** (*PartitionFilters* và *PushedFilters*).
+
+![Dashboard Performance Benchmark SQL](images/dashboard_benchmark.png)
+
+---
+
+## Phần 10: Bảng Phân Công Công Việc Nhóm 3
+
+Bảng phân công dưới đây ánh xạ chính xác nhiệm vụ của 4 thành viên Nhóm 3 từ kế hoạch đề tài ban đầu sang cấu trúc mã nguồn chuẩn hóa `src/`, `docker/`, `sql/`, `scripts/`, `tests/` và `docs/` hiện tại trong kho lưu trữ:
+
+| STT | Họ và Tên | MSSV | Module Phụ Trách | Công Việc Cụ Thể Đã Thực Hiện | Tệp Bàn Giao Thực Tế Trong Kho Mã Nguồn |
+|---:|---|---|---|---|---|
+| **1** | **Phạm Văn Quyết** | `202416331` | **Hạ tầng Docker & Tầng Thu thập (Ingestion)** | Thiết kế cụm 9 dịch vụ Docker Compose (`Zookeeper`, `Kafka`, `HDFS NameNode/DataNode`, `Spark Master/Worker`, `PostgreSQL`, `Streamlit`), cấu hình `hadoop.env` (`128MB` block, `RF=1`), tạo topic Kafka `clickstream-events` (`3` partitions, `key=user_id`), xây dựng bộ sinh sự kiện Clickstream (hỗ trợ burst, late data đúng biên `600s/601s`, poison pill, clock-skew) và chuẩn hóa cấu hình tập trung + `.dockerignore`. | `docker-compose.yml`, `hadoop.env`, `.dockerignore`, `docker/Dockerfile.generator`, `docker/Dockerfile.spark`, `src/config.py`, `src/ingestion/event_generator.py`, `scripts/submit_spark_jobs.sh` |
+| **2** | **Vũ Việt Tiến** | `202416362` | **Lưu trữ HDFS 3 Tầng & Xử lý Khối (Batch Layer)** | Xây dựng bộ nạp & chuyển đổi tập dữ liệu lịch sử >1M bản ghi / Kaggle CSV theo chunk; triển khai đường ống ETL 3 tầng HDFS (`Raw CSV/JSON → Refined Parquet/Snappy → Partitioned year=/month=/`) với 7 bước kiểm định Veracity, bảng cách ly `quarantine_records` và hoán đổi thư mục nguyên tử; lập trình phân tích Spark SQL (doanh thu, Top 10 `LEFT JOIN`, trạng thái đơn) và phân cụm **MLlib RFM K-Means (`k=4`)**. | `src/ingestion/historical_data_loader.py`, `src/storage/hdfs_storage_manager.py`, `src/batch/batch_processor.py`, `src/batch/run_spark_batch_job.py`, `scripts/run_local_demo.py` |
+| **3** | **Nguyễn Xuân Hồng Quân** | `202416321` | **Xử lý Luồng Thời gian thực (Speed Layer)** | Xây dựng luồng **Spark Structured Streaming** đọc Kafka `clickstream-events`, xử lý **Event-Time Sliding Window (`1 phút`, trượt `10 giây`)** và **Watermarking (`10 phút`)**; tách 4 query độc lập có checkpoint riêng (`serving_query`, `category_query`, `hdfs_query` dùng `dropDuplicatesWithinWatermark`, `quarantine_query` kèm guard SQL `NULL`); thiết kế bộ mô phỏng cửa sổ trượt event-driven cục bộ chống OOM và loại cửa sổ đuôi dở dang. | `src/streaming/stream_processor.py`, `src/streaming/run_spark_stream_job.py`, `tests/test_edge_cases.py` *(nhóm kiểm thử Streaming & Watermark)* |
+| **4** | **Đặng Minh Quân** | `202416323` | **Tầng Phục vụ (Serving), Benchmark SQL, Dashboard & Báo cáo** | Thiết kế lược đồ PostgreSQL/SQLite (`11` bảng, `4` chỉ mục, view hợp nhất `v_lambda_unified_sales`) và client hỗ trợ idempotent `upsert_dataframe` + WAL read-only safe; lập trình bộ thực nghiệm **Benchmark SQL (Q1–Q4)** và thực nghiệm **Row Group Size (`32–256 MB`)** đo I/O từ Parquet Footer metadata & Spark AQE; phát triển giao diện **Streamlit Liquid Glass Dashboard (4 Views)** chống XSS; tổng hợp kiểm thử, Notebook, báo cáo và slide bảo vệ. | `sql/init.sql`, `src/serving/db_client.py`, `src/benchmark/sql_benchmark.py`, `src/dashboard/ui.py`, `src/dashboard/app.py`, `docker/Dockerfile.dashboard`, `notebooks/IT4931_Ecommerce_Analysis_and_Benchmark.ipynb`, `tests/test_pipeline.py`, `docs/*`, `README.md` |
+
+---
+
+## Phần 11: Kết Luận, Hạn Chế Môi Trường Lab & Hướng Phát Triển
+
+### 11.1. Kết luận
+Dự án đã hoàn thành toàn bộ các mục tiêu học thuật và kỹ thuật đề ra cho học phần **IT4931**:
+1. **Xây dựng thành công đường ống dữ liệu TMĐT theo kiến trúc Lambda** hội tụ đầy đủ 4 khối cốt lõi (Ingestion/Storage, Batch Processing, Speed Processing, Serving/Visualization) với **11 bảng + 1 view hợp nhất (`v_lambda_unified_sales`)** và **25/25 kiểm thử tự động đạt chuẩn**.
+2. **Định lượng rõ ràng giá trị của tối ưu hóa lưu trữ hướng cột và phân vùng:** Chuyển từ Raw CSV (`94.48 MB`) sang Parquet + Snappy + Dictionary + Sort-on-Write giảm **`69.2%`** dung lượng lưu trữ (`29.13 MB`, `3.24×`). Trên bộ Benchmark SQL apples-to-apples (`100,000` dòng/Row Group), **Partitioned Parquet** đạt tốc độ nhanh gấp **`55.24×`** và giảm **`98.37%`** dung lượng I/O ở `Q1`, trong khi ở `Q2`/`Q3` (không lọc theo khóa phân vùng) **Unpartitioned Parquet** vượt trội hơn hoặc tương đương — minh chứng trực quan cho trade-off giữa chi phí metadata nhiều tệp và lợi ích của **Partition Pruning**.
+3. **Làm chủ bài toán độ tin cậy (Veracity) và xử lý luồng (Velocity):** Chuỗi 7 kiểm tra waterfall loại bỏ chính xác `8,797` bản ghi bẩn/trùng trên tập `1,050,000` giao dịch và lưu vết vào `quarantine_records`, kết hợp cơ chế **Event-Time Sliding Window 1m/10s** và **Watermark 10m** kiểm soát chặt chẽ dữ liệu đến muộn, poison pill và clock-skew.
+
+### 11.2. Hạn chế trong Môi trường Thực nghiệm (Lab)
+Nhóm ghi nhận thẳng thắn các giới hạn do điều kiện triển khai đơn máy (*single-host lab*) để làm rõ phạm vi kết luận khi phản biện:
+- **Cụm hạ tầng đơn nút (*Single-Node Docker Lab*):** Chỉ có `1` Zookeeper, `1` Kafka Broker (`RF = 1` nên `acks=all` chưa kiểm chứng được failover đa ISR), `1` HDFS NameNode (điểm lỗi đơn — SPOF) và `1` DataNode (`dfs.replication = 1`), tắt Kerberos/TLS cho Spark RPC và phân quyền HDFS.
+- **Quy mô tệp nhỏ hơn 1 HDFS Block và bài toán Small Files:** Với 1.05M giao dịch (~`29.67 MB` sau nén), mỗi tệp phân vùng tháng trung bình `2.47 MB` (nhỏ hơn nhiều so với `dfs.blocksize = 128 MB`), nên trong thực nghiệm Row Group cục bộ mức `32 MB` (`5/5` RGs) cho thời gian truy vấn thấp hơn `128 MB` (`2/2` RGs) — trái với lợi thế *Data Locality* 1:1 của `128 MB` chỉ thể hiện rõ ở tập dữ liệu hàng chục GB trở lên. Đồng thời, nhánh `hdfs_query` ghi mỗi `30s` theo `year=/month=/event_type=/` sẽ tích tụ tệp nhỏ nếu chạy dài ngày mà không có bước gộp tệp (*compaction*).
+- **Chênh lệch môi trường đo cục bộ vs cụm Spark:** Các con số trong `data/serving_layer.db` được thu thập bằng động cơ PyArrow/Pandas cục bộ (gắn nhãn rõ `[PyArrow Local Scan — Catalyst Equivalent]`) do máy phát triển chưa chạy Docker daemon; khi triển khai trên cụm Docker/Spark cần chạy `bash scripts/submit_spark_jobs.sh` để thu thập kế hoạch Catalyst/AQE vật lý từ JVM Spark.
+
+### 11.3. Hướng Phát triển Tương lai
+1. **Nâng cấp cụm đa nút sẵn sàng cao (HA Production Cluster):** Triển khai HDFS NameNode HA (`QJM`) với `dfs.replication = 3`, cụm Kafka tối thiểu 3 broker (`RF = 3`, `min.insync.replicas = 2`) kèm **Confluent Schema Registry** (Avro/Protobuf) và topic Kafka Dead-Letter riêng biệt thay vì ghi thẳng bảng quan hệ.
+2. **Kiến trúc Lakehouse (Apache Iceberg / Delta Lake) & Compaction tự động:** Thay thế thư mục Parquet thuần ở tầng Refined/Partitioned bằng bảng **Iceberg/Delta** hỗ trợ giao dịch ACID, *Time Travel*, tiến hóa lược đồ (*Schema Evolution*), *Z-Ordering* theo `(Category, Price)` và tác vụ *compaction* định kỳ giải quyết triệt để bài toán *Small Files* từ tầng Speed.
+3. **Tối ưu phân cụm RFM & Giám sát vận hành:** Mở rộng bài toán học máy sang mô hình dự báo rời bỏ (*Churn Prediction*) và gợi ý sản phẩm theo thời gian thực (*Online Feature Store*), đồng thời tích hợp **Prometheus + Grafana** giám sát Kafka Consumer Lag, Spark Streaming batch duration và HDFS NameNode Heap.
+
+---
+
+## Phần 12: Tài Liệu Tham Khảo
+
+1. **TS. Vũ Tuyết Trinh**, *Bài giảng học phần IT4931 — Lưu trữ và Xử lý Dữ liệu Lớn* (`note1_Overview_BigData.pdf`, `note2_Hadoop.pdf`, `note3_HDFS.pdf`, `note4_NoSQL.pdf`, `note5_Kafka.pdf`, `note6_BatchProcessing.pdf`, `note7_StreamingProcessing.pdf`, `note8_Architecture.pdf`), Trường Công nghệ Thông tin và Truyền thông (SoICT), Đại học Bách Khoa Hà Nội.
+2. **Tom White (2012)**, *Hadoop: The Definitive Guide* (3rd/4th Edition), O'Reilly Media, Inc.
+3. **Bill Chambers & Matei Zaharia (2018)**, *Spark: The Definitive Guide — Big Data Processing Made Simple*, O'Reilly Media, Inc.
+4. **Dylan Scott, Viktor Gamov & Dave Klein (2022)**, *Kafka in Action*, Manning Publications.
+5. **Alex Gorelik (2019)**, *The Enterprise Big Data Lake: Delivering the Promise of Big Data and Data Science*, O'Reilly Media, Inc.
+6. **Apache Software Foundation**, *Apache Parquet Format Specification & Apache Spark 3.5.1 Structured Streaming Programming Guide*, truy cập tại `https://parquet.apache.org/docs/` và `https://spark.apache.org/docs/3.5.1/structured-streaming-programming-guide.html`.
+7. **REES46 / Kaggle Dataset**, *eCommerce Behavior Data from Multi Category Store* (`2019-Oct.csv`), `https://www.kaggle.com/datasets/mkechinov/ecommerce-behavior-data-from-multi-category-store`.
 
 ---
 *Báo cáo được biên soạn và kiểm chứng thực nghiệm bởi Nhóm 3 — Học phần IT4931 (Lưu trữ và Xử lý Dữ liệu Lớn).*
