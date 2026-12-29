@@ -202,12 +202,13 @@ IT4931_ecommerce-data-pipeline/
 
 ## 👥 VIII. Nhóm Thực Hiện
 
-| STT | Họ và Tên | MSSV | Phân hệ phụ trách chính |
-| :---: | :--- | :---: | :--- |
-| 1 | **Phạm Văn Quyết** | `202416331` | Hạ tầng Docker Compose, Kafka Ingestion & Event Generator (`src/ingestion/`, `src/config.py`) |
-| 2 | **Vũ Việt Tiến** | `202416362` | Lưu trữ 3 tầng HDFS/Parquet, Veracity ETL & Batch/MLlib (`src/storage/`, `src/batch/`) |
-| 3 | **Nguyễn Xuân Hồng Quân** | `202416321` | Spark Structured Streaming, Sliding Window, Watermarking & DLQ (`src/streaming/`, `scripts/submit_spark_jobs.sh`) |
-| 4 | **Đặng Minh Quân** | `202416323` | Serving Layer, SQL Benchmark, Dashboard, Kiểm thử & Báo cáo/Slide (`sql/`, `src/serving/`, `src/benchmark/`, `src/dashboard/`, `tests/`) |
+| STT | Họ và Tên | MSSV | Phân hệ phụ trách chính | Hoàn thành &amp; Đóng góp |
+| :---: | :--- | :---: | :--- | :---: |
+| 1 | **Phạm Văn Quyết** | `202416331` | Hạ tầng Docker Compose, Kafka Ingestion & Event Generator (`src/ingestion/`, `src/config.py`) | Hoàn thành trọn vẹn (**25%**) |
+| 2 | **Vũ Việt Tiến** | `202416362` | Lưu trữ 3 tầng HDFS/Parquet, Veracity ETL & Batch/MLlib (`src/storage/`, `src/batch/`) | Hoàn thành trọn vẹn (**25%**) |
+| 3 | **Nguyễn Xuân Hồng Quân** | `202416321` | Spark Structured Streaming, Sliding Window, Watermarking & DLQ (`src/streaming/`, `scripts/submit_spark_jobs.sh`) | Hoàn thành trọn vẹn (**25%**) |
+| 4 | **Đặng Minh Quân** | `202416323` | Serving Layer, SQL Benchmark, Dashboard, Kiểm thử & Báo cáo/Slide (`sql/`, `src/serving/`, `src/benchmark/`, `src/dashboard/`, `tests/`) | Hoàn thành trọn vẹn (**25%**) |
+| — | **Tổng cộng** | — | **04 thành viên** | **100%** |
 
 ---
 
